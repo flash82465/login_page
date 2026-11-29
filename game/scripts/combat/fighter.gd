@@ -7,7 +7,7 @@ extends CharacterBody3D
 ## frames d'invulnérabilité), HITSTUN / BLOCKSTUN (réaction à un coup), KO.
 ## Les animations sont provisoires : poses du bras, inclinaison du corps, bouclier, éclat rouge.
 
-enum State { IDLE, WALK, ATTACK, BLOCK, DODGE, HITSTUN, BLOCKSTUN, KO, JUMP }
+enum State { IDLE, WALK, ATTACK, BLOCK, DODGE, HITSTUN, BLOCKSTUN, KO, JUMP, CROUCH }
 
 signal health_changed(current: float, maximum: float)
 signal state_changed(previous: State, current: State)
@@ -147,6 +147,8 @@ func _physics_process(delta: float) -> void:
 			_process_dodge()
 		State.JUMP:
 			_process_jump(delta)
+		State.CROUCH:
+			_process_crouch(delta)
 		State.HITSTUN, State.BLOCKSTUN:
 			_process_stun(delta)
 		State.KO:
@@ -195,6 +197,10 @@ func is_attacking() -> bool:
 
 func is_jumping() -> bool:
 	return state == State.JUMP
+
+
+func is_crouching() -> bool:
+	return state == State.CROUCH
 
 
 func is_grounded() -> bool:
@@ -289,6 +295,9 @@ func _process_free(delta: float) -> void:
 		State.JUMP:
 			_start_jump()
 			return
+		State.CROUCH:
+			_start_crouch()
+			return
 	velocity.x = motor.compute_velocity_x(velocity.x, _intent.move_axis, delta, mass_kg)
 	_transition_to(State.WALK if absf(velocity.x) > 0.05 else State.IDLE)
 
@@ -372,6 +381,30 @@ func _start_jump() -> void:
 
 func _process_jump(delta: float) -> void:
 	velocity.x = motor.compute_air_velocity_x(velocity.x, _intent.move_axis, delta, mass_kg)
+
+
+func _start_crouch() -> void:
+	if not is_grounded() or not state_machine.can_transition_to(State.CROUCH):
+		return
+	_transition_to(State.CROUCH)
+
+
+func _process_crouch(delta: float) -> void:
+	var next := state_machine.resolve_crouch_action(_intent, _dodge_cooldown == 0, _buffered_attack != null)
+	match next:
+		State.DODGE:
+			_start_dodge()
+			return
+		State.BLOCK:
+			_start_block()
+			return
+		State.ATTACK:
+			_start_attack(_buffered_attack)
+			return
+		State.IDLE:
+			_transition_to(State.IDLE)
+			return
+	velocity.x = motor.compute_crouch_velocity_x(velocity.x, _intent.move_axis, delta, mass_kg)
 
 
 func _process_stun(delta: float) -> void:

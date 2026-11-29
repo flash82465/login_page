@@ -21,6 +21,7 @@ func read_intent(_fighter: Fighter, intent: FighterIntent) -> void:
 	_detect_taps()
 	intent.move_axis = Input.get_axis(&"move_left", &"move_right")
 	intent.block = Input.is_action_pressed(&"block")
+	intent.crouch = Input.is_action_pressed(&"move_down")
 	intent.attack_light = _consume(&"attack_light")
 	intent.attack_heavy = _consume(&"attack_heavy")
 	intent.dodge = _consume(&"dodge")

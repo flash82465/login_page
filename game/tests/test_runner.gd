@@ -75,6 +75,12 @@ func _ready() -> void:
 	await _test_jump_interactions_with_combat_states_and_reset()
 	await _test_jump_touch_controls_visual_and_camera()
 	await _test_jump_ai_stability_and_normal_combat()
+	# Mission 014 — accroupissement
+	await _test_crouch_transitions_hold_release_and_movement()
+	await _test_crouch_mutual_exclusion_with_jump_and_fsm_rules()
+	await _test_crouch_interactions_attack_block_dodge_hitstun_ko_reset()
+	await _test_crouch_touch_controls_and_visual_sync()
+	await _test_crouch_ai_stability_and_no_regression()
 	var total := _passed + _failed
 	if _failed == 0:
 		print("TESTS OK %d/%d" % [_passed, total])
@@ -2078,5 +2084,385 @@ func _test_jump_ai_stability_and_normal_combat() -> void:
 	_check(b.global_position.is_finite() and a.global_position.is_finite(), "position non finie détectée")
 	await _close(m)
 	_end()
+
+
+# --- Mission 014 : accroupissement ---------------------------------------------------------
+
+func _test_crouch_transitions_hold_release_and_movement() -> void:
+	_begin("Mission 014 : IDLE/WALK -> CROUCH, maintien sans oscillation, relâchement, déplacement accroupi, Z = 0")
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var ca = _ctrl(a)
+	var transitions: Array[Array] = []
+	var postures: Array[Array] = []
+	a.state_changed.connect(func(prev: Fighter.State, curr: Fighter.State) -> void:
+		transitions.append([prev, curr])
+	)
+	a.posture_changed.connect(func(prev: FighterStateMachine.Posture, curr: FighterStateMachine.Posture) -> void:
+		postures.append([prev, curr])
+	)
+
+	await _frames(3)
+	transitions.clear()
+	postures.clear()
+
+	# 1. IDLE -> CROUCH + maintien prolongé (60 frames) sans oscillation.
+	ca.crouch = true
+	await _frames(60)
+	_check(a.state == Fighter.State.CROUCH and a.is_crouching(), "CROUCH attendu depuis IDLE (state=%d)" % a.state)
+	_check(a.get_posture() == FighterStateMachine.Posture.CROUCHING, "posture CROUCHING attendue")
+	_check(transitions.size() == 1 and transitions[0] == [Fighter.State.IDLE, Fighter.State.CROUCH],
+		"oscillation détectée pendant maintien prolongé : %s" % [transitions])
+	_check(a.get_state_frame() >= 55, "state_frame réinitialisé pendant maintien (%d)" % a.get_state_frame())
+	_check(a.global_position.z == 0.0 and a.velocity.z == 0.0, "dérive Z pendant accroupissement")
+
+	# 2. Relâchement -> retour propre en IDLE / STANDING.
+	ca.crouch = false
+	await _frames(5)
+	_check(a.state == Fighter.State.IDLE and not a.is_crouching() and a.get_posture() == FighterStateMachine.Posture.STANDING,
+		"retour debout en IDLE manqué après relâchement (state=%d)" % a.state)
+	_check(transitions.size() == 2 and transitions[1] == [Fighter.State.CROUCH, Fighter.State.IDLE],
+		"transitions de relâchement incohérentes : %s" % [transitions])
+	_check(postures.size() == 2
+		and postures[0] == [FighterStateMachine.Posture.STANDING, FighterStateMachine.Posture.CROUCHING]
+		and postures[1] == [FighterStateMachine.Posture.CROUCHING, FighterStateMachine.Posture.STANDING],
+		"posture_changed incohérent : %s" % [postures])
+
+	# 3. Appuis et relâchements rapides : propres et sans blocage.
+	for _cycle in 3:
+		ca.crouch = true
+		await _frames(3)
+		_check(a.state == Fighter.State.CROUCH, "cycle rapide : entrée CROUCH manquée")
+		ca.crouch = false
+		await _frames(3)
+		_check(a.state == Fighter.State.IDLE, "cycle rapide : sortie IDLE manquée")
+
+	# 4. Transition WALK -> CROUCH.
+	ca.move_axis = -1.0
+	await _frames(8)
+	_check(a.state == Fighter.State.WALK, "WALK attendu avant accroupissement en marche")
+	transitions.clear()
+	ca.crouch = true
+	await _frames(3)
+	_check(a.state == Fighter.State.CROUCH and transitions.size() == 1
+		and transitions[0] == [Fighter.State.WALK, Fighter.State.CROUCH],
+		"transition WALK -> CROUCH invalide : %s" % [transitions])
+
+	# 5. Déplacement horizontal accroupi : vitesse réduite, aucune oscillation CROUCH <-> WALK, Z = 0.
+	var x_before := a.global_position.x
+	ca.move_axis = -1.0
+	var max_crouch_vx := 0.0
+	for _i in 25:
+		await _frames(1)
+		max_crouch_vx = maxf(max_crouch_vx, absf(a.velocity.x))
+	var expected_max := a.motor.max_speed * a.motor.crouch_speed_factor
+	_check(a.state == Fighter.State.CROUCH and transitions.size() == 1,
+		"déplacement accroupi ne doit pas osciller hors CROUCH : %s" % [transitions])
+	_check(a.global_position.x < x_before - 0.3,
+		"le combattant accroupi doit se déplacer horizontalement (dx=%.2f)" % (a.global_position.x - x_before))
+	_check(absf(a.velocity.x) <= expected_max + 0.05,
+		"vitesse accroupie excessive (%.2f > %.2f)" % [absf(a.velocity.x), expected_max])
+	_check(a.global_position.z == 0.0 and a.velocity.z == 0.0, "dérive Z pendant déplacement accroupi")
+
+	ca.move_axis = 0.0
+	ca.crouch = false
+	await _frames(15)
+	_check(a.state == Fighter.State.IDLE and a.get_posture() == FighterStateMachine.Posture.STANDING,
+		"retour IDLE après déplacement accroupi manqué")
+	await _close(m)
+	_end()
+
+
+func _test_crouch_mutual_exclusion_with_jump_and_fsm_rules() -> void:
+	_begin("Mission 014 : exclusion mutuelle CROUCH/JUMP et cohérence exhaustive des règles FSM")
+	# 1. Règles déclaratives FSM pour CROUCH.
+	_check(FighterStateMachine.is_transition_allowed(FighterStateMachine.State.IDLE, FighterStateMachine.State.CROUCH),
+		"IDLE -> CROUCH doit être autorisé")
+	_check(FighterStateMachine.is_transition_allowed(FighterStateMachine.State.WALK, FighterStateMachine.State.CROUCH),
+		"WALK -> CROUCH doit être autorisé")
+	for forbidden_to_crouch in [
+		FighterStateMachine.State.ATTACK, FighterStateMachine.State.BLOCK,
+		FighterStateMachine.State.DODGE, FighterStateMachine.State.JUMP,
+		FighterStateMachine.State.HITSTUN, FighterStateMachine.State.BLOCKSTUN,
+		FighterStateMachine.State.KO, FighterStateMachine.State.CROUCH,
+	]:
+		_check(not FighterStateMachine.is_transition_allowed(forbidden_to_crouch, FighterStateMachine.State.CROUCH),
+			"transition interdite %d -> CROUCH autorisée" % forbidden_to_crouch)
+	for forbidden_from_crouch in [
+		FighterStateMachine.State.WALK, FighterStateMachine.State.JUMP,
+		FighterStateMachine.State.BLOCKSTUN, FighterStateMachine.State.CROUCH,
+	]:
+		_check(not FighterStateMachine.is_transition_allowed(FighterStateMachine.State.CROUCH, forbidden_from_crouch),
+			"transition interdite CROUCH -> %d autorisée" % forbidden_from_crouch)
+
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var ca = _ctrl(a)
+	await _frames(2)
+
+	# 2. Impossible de sauter directement depuis CROUCH.
+	ca.crouch = true
+	await _frames(4)
+	_check(a.state == Fighter.State.CROUCH and not a.can_transition_to(Fighter.State.JUMP),
+		"CROUCH ne doit pas pouvoir transitionner vers JUMP")
+	ca.press_jump()
+	await _frames(5)
+	_check(a.state == Fighter.State.CROUCH and a.is_grounded() and a.global_position.y <= Fighter.GROUND_EPSILON,
+		"saut déclenché depuis CROUCH (state=%d, y=%.3f)" % [a.state, a.global_position.y])
+
+	# 3. Après relâchement explicite (CROUCH -> IDLE), le saut redevient possible.
+	ca.crouch = false
+	await _frames(2)
+	_check(a.state == Fighter.State.IDLE, "IDLE attendu après relâchement")
+	ca.press_jump()
+	await _frames(2)
+	_check(a.state == Fighter.State.JUMP and a.global_position.y > 0.1, "saut impossible après retour debout")
+
+	# 4. Maintenir crouch en plein saut ne passe pas en CROUCH en l'air.
+	ca.crouch = true
+	await _frames(6)
+	_check(a.state == Fighter.State.JUMP and a.get_posture() == FighterStateMachine.Posture.AIR,
+		"CROUCH ne doit pas interrompre JUMP en l'air")
+	ca.crouch = false
+	for _i in 45:
+		await _frames(1)
+		if a.state != Fighter.State.JUMP:
+			break
+
+	# 5. Entrées simultanées jump + crouch depuis IDLE : mutuellement exclusives (crouch bloque jump).
+	await _frames(3)
+	ca.crouch = true
+	ca.press_jump()
+	await _frames(2)
+	_check(a.state == Fighter.State.CROUCH and a.get_posture() == FighterStateMachine.Posture.CROUCHING,
+		"jump + crouch simultanés doivent rester exclusifs en CROUCH (state=%d)" % a.state)
+	ca.crouch = false
+	await _close(m)
+	_end()
+
+
+func _test_crouch_interactions_attack_block_dodge_hitstun_ko_reset() -> void:
+	_begin("Mission 014 : interactions CROUCH avec ATTACK, BLOCK, DODGE, HITSTUN, KO et reset de manche")
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var b: Fighter = m.fighter_b
+	var ca = _ctrl(a)
+	_place(a, -3.0)
+	_place(b, 3.0)
+	await _frames(2)
+
+	# 1. CROUCH + ATTACK : conforme aux priorités FSM (CROUCH -> ATTACK), puis ATTACK non interrompu par crouch.
+	ca.crouch = true
+	await _frames(3)
+	_check(a.state == Fighter.State.CROUCH, "CROUCH attendu avant attaque")
+	ca.press_light()
+	await _frames(2)
+	_check(a.state == Fighter.State.ATTACK and a.get_posture() == FighterStateMachine.Posture.STANDING,
+		"CROUCH + ATTACK doit lancer ATTACK selon les priorités FSM (state=%d)" % a.state)
+	await _frames(4)
+	_check(a.state == Fighter.State.ATTACK, "maintenir crouch ne doit pas interrompre ATTACK")
+	ca.crouch = false
+	await _frames(a.light_attack.total_frames() + 2)
+
+	# 2. CROUCH + BLOCK : priorité BLOCK > CROUCH sans oscillation ; BLOCK non interrompu par crouch.
+	ca.crouch = true
+	await _frames(3)
+	ca.block = true
+	await _frames(10)
+	_check(a.state == Fighter.State.BLOCK and a.is_blocking(),
+		"CROUCH + BLOCK doit passer en BLOCK sans oscillation (state=%d)" % a.state)
+	ca.block = false
+	ca.crouch = false
+	await _frames(3)
+
+	# 3. CROUCH + DODGE : DODGE interrompt CROUCH et n'est pas interrompu par crouch.
+	ca.crouch = true
+	await _frames(3)
+	ca.press_dodge()
+	await _frames(2)
+	_check(a.state == Fighter.State.DODGE, "CROUCH + DODGE doit lancer DODGE (state=%d)" % a.state)
+	await _frames(6)
+	_check(a.state == Fighter.State.DODGE, "maintenir crouch ne doit pas interrompre DODGE")
+	ca.crouch = false
+	await _frames(Fighter.DODGE_FRAMES + 10)
+
+	# 4. Interruption par HITSTUN.
+	ca.crouch = true
+	await _frames(3)
+	_check(a.state == Fighter.State.CROUCH, "CROUCH attendu avant HITSTUN")
+	a.apply_hit(5.0, 12, -1.5, false)
+	_check(a.state == Fighter.State.HITSTUN and a.get_posture() == FighterStateMachine.Posture.STANDING,
+		"HITSTUN doit interrompre CROUCH (state=%d)" % a.state)
+	ca.crouch = false
+	await _frames(16)
+	_check(a.state == Fighter.State.IDLE, "retour IDLE attendu après HITSTUN")
+
+	# 5. Interruption par KO.
+	ca.crouch = true
+	await _frames(3)
+	a.apply_hit(a.max_health + 10.0, 12, -2.0, false)
+	_check(a.state == Fighter.State.KO and a.get_posture() == FighterStateMachine.Posture.KO,
+		"KO doit interrompre CROUCH")
+	await _frames(8)
+	ca.crouch = false
+	await _frames(5)
+	_check(a.state == Fighter.State.KO, "relâcher crouch ne doit pas sortir de KO")
+
+	# 6. Reset de round pendant CROUCH.
+	a.reset_for_round()
+	await _frames(2)
+	ca.crouch = true
+	await _frames(4)
+	_check(a.state == Fighter.State.CROUCH, "CROUCH attendu avant reset_for_round")
+	a.reset_for_round()
+	_check(a.state == Fighter.State.IDLE and a.get_posture() == FighterStateMachine.Posture.STANDING
+		and a.velocity == Vector3.ZERO,
+		"reset_for_round() pendant CROUCH doit restaurer IDLE / STANDING")
+	ca.crouch = false
+	await _close(m)
+	_end()
+
+
+func _test_crouch_touch_controls_and_visual_sync() -> void:
+	_begin("Mission 014 : bouton tactile Crouch, multitouch, glissement sans faux accroupissement et synchro visuelle")
+	var m = await _new_match(false, true)
+	var a: Fighter = m.fighter_a
+	var left_pad: Control = m.get_node("Interface/TouchControls/LeftPad")
+	var right_pad: Control = m.get_node("Interface/TouchControls/RightPad")
+	var crouch_btn: TouchScreenButton = left_pad.get_node_or_null("Crouch")
+	var jump_btn: TouchScreenButton = left_pad.get_node("Jump")
+	var move_left: TouchScreenButton = left_pad.get_node("MoveLeft")
+	var move_right: TouchScreenButton = left_pad.get_node("MoveRight")
+	_check(crouch_btn != null and crouch_btn.visible, "bouton tactile LeftPad/Crouch manquant ou invisible")
+	_check(crouch_btn.action == "move_down" and not crouch_btn.passby_press,
+		"Crouch doit être relié à move_down avec passby_press = false")
+
+	# Aucun chevauchement avec les boutons voisins ni dépassement du viewport.
+	var crouch_rect := _button_rect(crouch_btn)
+	var vp_rect := get_viewport().get_visible_rect()
+	_check(vp_rect.encloses(crouch_rect),
+		"le bouton Crouch dépasse du viewport (rect=%s, vp=%s)" % [crouch_rect, vp_rect])
+	_check(not crouch_rect.intersects(_button_rect(move_left))
+		and not crouch_rect.intersects(_button_rect(move_right))
+		and not crouch_rect.intersects(_button_rect(jump_btn)),
+		"le bouton Crouch chevauche MoveLeft, MoveRight ou Jump")
+	for child in right_pad.get_children():
+		var rb := child as TouchScreenButton
+		if rb != null:
+			_check(not crouch_rect.intersects(_button_rect(rb)), "le bouton Crouch chevauche %s" % rb.name)
+
+	# Glisser entre MoveLeft et MoveRight ne déclenche aucun accroupissement involontaire.
+	_touch(0, _button_center(move_left), true)
+	await _frames(3)
+	_drag(0, _button_center(move_left), _button_center(move_right))
+	await _frames(3)
+	_check(a.state != Fighter.State.CROUCH, "glisser entre les flèches a déclenché un accroupissement involontaire")
+	_touch(0, _button_center(move_right), false)
+	await _frames(15)
+
+	# Mesure visuelle debout avant accroupissement.
+	var visual := a.get_node("Visual")
+	var standing_head_y := 0.0
+	if visual is SilhouetteVisual:
+		standing_head_y = (visual as SilhouetteVisual).joint_global(&"head").y
+
+	# Maintien tactile sur Crouch = reste accroupi ; multitouch + MoveLeft = déplacement accroupi.
+	var crouch_center := _button_center(crouch_btn)
+	_touch(0, crouch_center, true)
+	await _frames(8)
+	_check(a.state == Fighter.State.CROUCH and a.get_posture() == FighterStateMachine.Posture.CROUCHING,
+		"maintien tactile sur Crouch n'a pas activé CROUCH")
+
+	# Vérification synchronisation visuelle capsule & silhouette.
+	if visual is CapsuleVisual:
+		var v3 := visual as Node3D
+		_check(is_equal_approx(v3.scale.y, 0.65) and v3.rotation.z < -0.05,
+			"visuel capsule non abaissé en CROUCH (scale.y=%.2f, rot.z=%.2f)" % [v3.scale.y, v3.rotation.z])
+	elif visual is SilhouetteVisual:
+		var sv := visual as SilhouetteVisual
+		_check(sv.current_animation() == &"accroupi", "animation silhouette &'accroupi' attendue")
+		var crouch_head_y := sv.joint_global(&"head").y
+		_check(standing_head_y - crouch_head_y >= 0.25,
+			"hauteur de tête silhouette insuffisamment abaissée (debout=%.3f, accroupi=%.3f)" % [standing_head_y, crouch_head_y])
+		_check(absf(sv.lowest_point_global()) < 0.05,
+			"pieds silhouette décollés ou sous le sol en CROUCH (%.3f)" % sv.lowest_point_global())
+
+	# Multitouch simultané : Crouch (doigt 0) + MoveLeft (doigt 1) -> déplacement accroupi.
+	var x_start := a.global_position.x
+	_touch(1, _button_center(move_left), true)
+	await _frames(20)
+	_check(a.state == Fighter.State.CROUCH and a.global_position.x < x_start - 0.2,
+		"multitouch Crouch + MoveLeft n'a pas déplacé le combattant accroupi")
+	_touch(1, _button_center(move_left), false)
+	await _frames(4)
+	_check(a.state == Fighter.State.CROUCH, "relâcher MoveLeft ne doit pas quitter CROUCH")
+
+	# Relâchement du bouton Crouch -> retour debout et aucune déformation visuelle permanente.
+	_touch(0, crouch_center, false)
+	await _frames(10)
+	_check(a.state == Fighter.State.IDLE and a.get_posture() == FighterStateMachine.Posture.STANDING,
+		"relâcher Crouch n'a pas remis le combattant debout")
+	if visual is CapsuleVisual:
+		var v3 := visual as Node3D
+		_check(is_equal_approx(v3.scale.y, 1.0) and is_equal_approx(v3.rotation.z, 0.0),
+			"déformation permanente capsule après CROUCH (scale.y=%.2f, rot.z=%.2f)" % [v3.scale.y, v3.rotation.z])
+	elif visual is SilhouetteVisual:
+		var sv := visual as SilhouetteVisual
+		_check(sv.current_animation() == &"locomotion", "animation silhouette non revenue à locomotion")
+		var recovered_head_y := sv.joint_global(&"head").y
+		_check(absf(recovered_head_y - standing_head_y) < 0.04,
+			"déformation permanente silhouette après CROUCH (avant=%.3f, après=%.3f)" % [standing_head_y, recovered_head_y])
+
+	# Vérification clavier move_down maintenu via PlayerInputController.
+	Input.action_press(&"move_down")
+	await _frames(5)
+	_check(a.state == Fighter.State.CROUCH, "action clavier move_down n'active pas CROUCH")
+	Input.action_release(&"move_down")
+	await _frames(5)
+	_check(a.state == Fighter.State.IDLE, "relâcher move_down ne remet pas debout")
+	await _close(m)
+	_end()
+
+
+func _test_crouch_ai_stability_and_no_regression() -> void:
+	_begin("Mission 014 : stabilité de l'IA face à un joueur qui s'accroupit et validité des transitions")
+	var m = await _new_match(true, false)
+	var a: Fighter = m.fighter_a
+	var b: Fighter = m.fighter_b
+	var ca = _ctrl(a)
+	var ai: AIController = b.controller
+	ai.rng_seed = 20261119
+	ai.reset()
+
+	var invalid: Array[String] = []
+	for f: Fighter in [a, b]:
+		f.state_changed.connect(func(previous: Fighter.State, current: Fighter.State) -> void:
+			if not FighterStateMachine.is_transition_allowed(previous, current):
+				invalid.append("%s: %d -> %d" % [f.display_name, previous, current])
+		)
+
+	var crouch_entries := [0]
+	a.state_changed.connect(func(_p: Fighter.State, c: Fighter.State) -> void:
+		if c == Fighter.State.CROUCH:
+			crouch_entries[0] += 1
+	)
+
+	for frame in 300:
+		var phase := frame % 60
+		ca.crouch = phase >= 10 and phase < 35
+		ca.move_axis = -1.0 if phase >= 15 and phase < 30 else 0.0
+		await _frames(1)
+		if m.match_over:
+			break
+	ca.crouch = false
+	ca.move_axis = 0.0
+
+	_check(crouch_entries[0] >= 3, "pas assez de cycles d'accroupissement simulés face à l'IA (%d)" % crouch_entries[0])
+	_check(invalid.is_empty(), "transitions illégales face à l'IA : %s" % [invalid])
+	_check(a.global_position.z == 0.0 and b.global_position.z == 0.0, "dérive Z détectée face à l'IA")
+	_check(a.global_position.is_finite() and b.global_position.is_finite(), "position non finie détectée")
+	await _close(m)
+	_end()
+
 
 

@@ -61,6 +61,8 @@ func update_visual(fighter: Fighter) -> void:
 			lean = -0.08
 		elif fighter.velocity.y < -0.5:
 			lean = 0.06
+	elif fighter.state == Fighter.State.CROUCH:
+		lean = -0.10
 	_arm_pivot.position.x = arm_x
 	_arm_pivot.scale = Vector3(arm_scale, arm_scale, arm_scale)
 	rotation.z = lean
@@ -73,6 +75,8 @@ func update_visual(fighter: Fighter) -> void:
 			scale.y = 0.96
 		else:
 			scale.y = 0.94
+	elif fighter.state == Fighter.State.CROUCH:
+		scale.y = 0.65
 	else:
 		scale.y = 1.0
 	_shield.visible = fighter.is_blocking()

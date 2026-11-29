@@ -3,6 +3,7 @@ extends FighterController
 
 var move_axis: float = 0.0
 var block: bool = false
+var crouch: bool = false
 var _light: bool = false
 var _heavy: bool = false
 var _dodge: bool = false
@@ -29,6 +30,7 @@ func read_intent(_fighter: Fighter, intent: FighterIntent) -> void:
 	intent.clear()
 	intent.move_axis = move_axis
 	intent.block = block
+	intent.crouch = crouch
 	intent.attack_light = _light
 	intent.attack_heavy = _heavy
 	intent.dodge = _dodge

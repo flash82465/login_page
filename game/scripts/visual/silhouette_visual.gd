@@ -47,7 +47,7 @@ const CAP_RINGS := 4
 const FLASH_AMOUNT := 0.55
 const MARK_RADIUS := 0.0075
 ## Durée des fondus (images) en entrant dans chaque animation.
-const BLEND_FRAMES := {&"locomotion": 5, &"garde": 4, &"coup_bloque": 3, &"legere": 3, &"lourde": 3, &"recul": 4, &"esquive": 3, &"saut": 3, &"ko": 26}
+const BLEND_FRAMES := {&"locomotion": 5, &"garde": 4, &"coup_bloque": 3, &"legere": 3, &"lourde": 3, &"recul": 4, &"esquive": 3, &"saut": 3, &"accroupi": 4, &"ko": 26}
 ## Calage au sol : « sol » (pieds posés), « libre » (petit saut de l'esquive / saut), « allonge » (corps au sol).
 const GROUND_MODE := {&"esquive": &"libre", &"saut": &"libre", &"ko": &"allonge"}
 const BREATH_PERIOD := 96
@@ -292,6 +292,8 @@ func _animation_for(fighter: Fighter) -> StringName:
 			return &"esquive"
 		Fighter.State.JUMP:
 			return &"saut"
+		Fighter.State.CROUCH:
+			return &"accroupi"
 		Fighter.State.KO:
 			return &"ko"
 	return &"locomotion"
@@ -327,9 +329,36 @@ func _sample(anim: StringName, fighter: Fighter) -> Dictionary:
 			return _solved(_mix(_keys[&"esquive"], rest, smoothstep(0.0, 1.0, minf(1.0, (frame - 13) / 7.0))))
 		&"saut":
 			return _jump_pose(fighter)
+		&"accroupi":
+			return _crouch_pose(fighter)
 		&"ko":
 			return _solved(_keys[&"ko"])
 	return _locomotion()
+
+
+## Pose d'accroupissement (Mission 014) : centre de gravité nettement abaissé, jambes fléchies
+## par cinématique inverse avec pieds ancrés au sol, buste compact en garde basse.
+func _crouch_pose(fighter: Fighter) -> Dictionary:
+	var rest: Dictionary = _keys[&"attente"]
+	var s: Dictionary = _keys[&"esquive"].duplicate(true)
+	var hips: Vector2 = s["hips"]
+	s["hips"] = Vector2(hips.x + 0.04, hips.y - 0.26)
+	var angles: PackedFloat64Array = (s["angles"] as PackedFloat64Array).duplicate()
+	angles[0] -= 0.14
+	angles[1] -= 0.14
+	angles[2] -= 0.10
+	s["angles"] = angles
+	var ankle_n: Vector2 = rest["ankle_n"]
+	var ankle_f: Vector2 = rest["ankle_f"]
+	var step := 0.0
+	if absf(fighter.velocity.x) > 0.05:
+		step = sin(_walk_distance / maxf(float(_walk["cycle"]), 0.1) * TAU) * 0.05
+	s["ankle_n"] = Vector2(ankle_n.x + 0.05 + step, ankle_n.y)
+	s["ankle_f"] = Vector2(ankle_f.x - 0.05 - step, ankle_f.y)
+	s["foot_n"] = float(rest["foot_n"])
+	s["foot_f"] = float(rest["foot_f"])
+	s["ik"] = true
+	return _solved(s)
 
 
 ## Pose de saut (Mission 013) : montée groupée, sommet équilibré, descente jambes étendues vers le sol.

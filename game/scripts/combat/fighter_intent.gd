@@ -9,6 +9,7 @@ var attack_heavy: bool = false
 var block: bool = false
 var dodge: bool = false
 var jump: bool = false
+var crouch: bool = false
 
 
 func clear() -> void:
@@ -18,3 +19,4 @@ func clear() -> void:
 	block = false
 	dodge = false
 	jump = false
+	crouch = false

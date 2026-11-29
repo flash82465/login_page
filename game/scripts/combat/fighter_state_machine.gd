@@ -14,8 +14,8 @@ extends RefCounted
 signal state_changed(previous: int, current: int)
 signal posture_changed(previous: Posture, current: Posture)
 
-enum State { IDLE, WALK, ATTACK, BLOCK, DODGE, HITSTUN, BLOCKSTUN, KO, JUMP }
-enum Posture { STANDING, AIR, KO }
+enum State { IDLE, WALK, ATTACK, BLOCK, DODGE, HITSTUN, BLOCKSTUN, KO, JUMP, CROUCH }
+enum Posture { STANDING, AIR, CROUCHING, KO }
 
 ## Priorité des actions volontaires depuis un état libre (du plus prioritaire au moins prioritaire).
 const FREE_ACTION_PRIORITY: Array[int] = [
@@ -23,10 +23,11 @@ const FREE_ACTION_PRIORITY: Array[int] = [
 	State.BLOCK,
 	State.ATTACK,
 	State.JUMP,
+	State.CROUCH,
 ]
 
 ## Règles déclaratives par état : posture, capacités et transitions autorisées.
-## Les futurs états (CROUCH, KNOCKDOWN, GETUP) s'ajoutent ici sans réécrire la machine.
+## Les futurs états (KNOCKDOWN, GETUP) s'ajoutent ici sans réécrire la machine.
 const STATE_RULES := {
 	State.IDLE: {
 		"posture": Posture.STANDING,
@@ -39,6 +40,7 @@ const STATE_RULES := {
 			State.BLOCK,
 			State.DODGE,
 			State.JUMP,
+			State.CROUCH,
 			State.HITSTUN,
 			State.KO,
 		],
@@ -54,6 +56,7 @@ const STATE_RULES := {
 			State.BLOCK,
 			State.DODGE,
 			State.JUMP,
+			State.CROUCH,
 			State.HITSTUN,
 			State.KO,
 		],
@@ -130,6 +133,20 @@ const STATE_RULES := {
 			State.KO,
 		],
 	},
+	State.CROUCH: {
+		"posture": Posture.CROUCHING,
+		"free_move": false,
+		"update_facing": true,
+		"accepts_input_actions": false,
+		"transitions": [
+			State.IDLE,
+			State.ATTACK,
+			State.BLOCK,
+			State.DODGE,
+			State.HITSTUN,
+			State.KO,
+		],
+	},
 }
 
 var current_state: int = State.IDLE
@@ -202,6 +219,7 @@ func reset() -> void:
 
 ## Résout la priorité des actions volontaires dans un état libre (IDLE / WALK).
 ## Retourne l'état d'action à engager, ou -1 si le combattant reste en mouvement libre.
+## Saut et accroupissement sont mutuellement exclusifs : maintenir crouch empêche jump.
 func resolve_free_action(intent: FighterIntent, can_dodge: bool, has_buffered_attack: bool, can_jump: bool = false) -> int:
 	if not accepts_input_actions():
 		return -1
@@ -217,8 +235,11 @@ func resolve_free_action(intent: FighterIntent, can_dodge: bool, has_buffered_at
 				if has_buffered_attack and can_transition_to(State.ATTACK):
 					return State.ATTACK
 			State.JUMP:
-				if intent.jump and can_jump and can_transition_to(State.JUMP):
+				if intent.jump and not intent.crouch and can_jump and can_transition_to(State.JUMP):
 					return State.JUMP
+			State.CROUCH:
+				if intent.crouch and can_jump and can_transition_to(State.CROUCH):
+					return State.CROUCH
 	return -1
 
 
@@ -230,5 +251,22 @@ func resolve_block_action(intent: FighterIntent, can_dodge: bool) -> int:
 	if intent.dodge and can_dodge and can_transition_to(State.DODGE):
 		return State.DODGE
 	if not intent.block and can_transition_to(State.IDLE):
+		return State.IDLE
+	return -1
+
+
+## Résout la sortie ou l'interruption volontaire depuis CROUCH selon les priorités FSM.
+## Le saut direct depuis CROUCH est strictement interdit (absent des transitions).
+## Retourne DODGE, BLOCK, ATTACK, IDLE ou -1 pour rester en CROUCH.
+func resolve_crouch_action(intent: FighterIntent, can_dodge: bool, has_buffered_attack: bool) -> int:
+	if current_state != State.CROUCH:
+		return -1
+	if intent.dodge and can_dodge and can_transition_to(State.DODGE):
+		return State.DODGE
+	if intent.block and can_transition_to(State.BLOCK):
+		return State.BLOCK
+	if has_buffered_attack and can_transition_to(State.ATTACK):
+		return State.ATTACK
+	if not intent.crouch and can_transition_to(State.IDLE):
 		return State.IDLE
 	return -1
