@@ -47,9 +47,9 @@ const CAP_RINGS := 4
 const FLASH_AMOUNT := 0.55
 const MARK_RADIUS := 0.0075
 ## Durée des fondus (images) en entrant dans chaque animation.
-const BLEND_FRAMES := {&"locomotion": 5, &"garde": 4, &"coup_bloque": 3, &"legere": 3, &"lourde": 3, &"recul": 4, &"esquive": 3, &"ko": 26}
-## Calage au sol : « sol » (pieds posés), « libre » (petit saut de l'esquive), « allonge » (corps au sol).
-const GROUND_MODE := {&"esquive": &"libre", &"ko": &"allonge"}
+const BLEND_FRAMES := {&"locomotion": 5, &"garde": 4, &"coup_bloque": 3, &"legere": 3, &"lourde": 3, &"recul": 4, &"esquive": 3, &"saut": 3, &"ko": 26}
+## Calage au sol : « sol » (pieds posés), « libre » (petit saut de l'esquive / saut), « allonge » (corps au sol).
+const GROUND_MODE := {&"esquive": &"libre", &"saut": &"libre", &"ko": &"allonge"}
 const BREATH_PERIOD := 96
 ## Part du chemin vers le coup atteinte à la dernière image de préparation, et courbe d'accélération.
 const STRIKE_LEAD := 0.85
@@ -290,6 +290,8 @@ func _animation_for(fighter: Fighter) -> StringName:
 			return &"recul"
 		Fighter.State.DODGE:
 			return &"esquive"
+		Fighter.State.JUMP:
+			return &"saut"
 		Fighter.State.KO:
 			return &"ko"
 	return &"locomotion"
@@ -323,9 +325,40 @@ func _sample(anim: StringName, fighter: Fighter) -> Dictionary:
 			if frame <= 13:
 				return _solved(_keys[&"esquive"])
 			return _solved(_mix(_keys[&"esquive"], rest, smoothstep(0.0, 1.0, minf(1.0, (frame - 13) / 7.0))))
+		&"saut":
+			return _jump_pose(fighter)
 		&"ko":
 			return _solved(_keys[&"ko"])
 	return _locomotion()
+
+
+## Pose de saut (Mission 013) : montée groupée, sommet équilibré, descente jambes étendues vers le sol.
+## Utilise uniquement les poses-clés existantes et la cinématique inverse ; le fondu vers « locomotion »
+## assure l'amorti à l'atterrissage.
+func _jump_pose(fighter: Fighter) -> Dictionary:
+	var rest: Dictionary = _keys[&"attente"]
+	var tuck: Dictionary = _keys[&"esquive"]
+	var vy := fighter.velocity.y
+	var s: Dictionary
+	if vy > 0.5:
+		var rise := smoothstep(0.0, 1.0, clampf(vy / Fighter.JUMP_VELOCITY, 0.0, 1.0))
+		s = _mix(tuck, rest, 0.2 * rise)
+		s["ankle_n"] = (s["ankle_n"] as Vector2) + Vector2(0.04, 0.14 * rise)
+		s["ankle_f"] = (s["ankle_f"] as Vector2) + Vector2(-0.04, 0.10 * rise)
+		s["foot_n"] = float(s["foot_n"]) - deg_to_rad(18.0) * rise
+		s["foot_f"] = float(s["foot_f"]) - deg_to_rad(14.0) * rise
+	elif vy < -0.5:
+		var fall := smoothstep(0.0, 1.0, clampf(-vy / Fighter.JUMP_VELOCITY, 0.0, 1.0))
+		s = _mix(tuck, rest, 0.65 * fall)
+		s["ankle_n"] = (s["ankle_n"] as Vector2) + Vector2(0.02, 0.06 * (1.0 - fall))
+		s["ankle_f"] = (s["ankle_f"] as Vector2) + Vector2(-0.02, 0.04 * (1.0 - fall))
+	else:
+		s = tuck.duplicate(true)
+		s["ankle_n"] = (s["ankle_n"] as Vector2) + Vector2(0.06, 0.18)
+		s["ankle_f"] = (s["ankle_f"] as Vector2) + Vector2(-0.05, 0.14)
+		s["foot_n"] = float(s["foot_n"]) - deg_to_rad(16.0)
+		s["foot_f"] = float(s["foot_f"]) - deg_to_rad(16.0)
+	return _solved(s)
 
 
 ## Attaque calée sur les images de combat : préparation (attente puis armé, puis départ du coup),

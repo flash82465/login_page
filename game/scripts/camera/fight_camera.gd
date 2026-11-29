@@ -39,7 +39,7 @@ func _process(delta: float) -> void:
 		_focus_x = mid + dead_zone
 	_focus_x = _clamp_focus(_focus_x)
 	global_position = global_position.lerp(_target_position(), 1.0 - exp(-smoothing * delta))
-	look_at(Vector3(global_position.x, height - 0.25, 0.0), Vector3.UP)
+	look_at(Vector3(global_position.x, global_position.y - 0.25, 0.0), Vector3.UP)
 
 
 func _mid_x() -> float:
@@ -53,4 +53,7 @@ func _clamp_focus(x: float) -> float:
 
 func _target_position() -> Vector3:
 	var separation := absf(_a.global_position.x - _b.global_position.x)
-	return Vector3(_focus_x, height, maxf(min_distance, separation * distance_per_meter + 2.5))
+	var max_y := maxf(maxf(_a.global_position.y, _b.global_position.y), 0.0)
+	var air_lift := max_y * 0.45 if max_y > 0.05 else 0.0
+	var air_back := max_y * 0.6 if max_y > 0.05 else 0.0
+	return Vector3(_focus_x, height + air_lift, maxf(min_distance, separation * distance_per_meter + 2.5) + air_back)

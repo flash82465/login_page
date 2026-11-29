@@ -7,7 +7,7 @@ extends CharacterBody3D
 ## frames d'invulnérabilité), HITSTUN / BLOCKSTUN (réaction à un coup), KO.
 ## Les animations sont provisoires : poses du bras, inclinaison du corps, bouclier, éclat rouge.
 
-enum State { IDLE, WALK, ATTACK, BLOCK, DODGE, HITSTUN, BLOCKSTUN, KO }
+enum State { IDLE, WALK, ATTACK, BLOCK, DODGE, HITSTUN, BLOCKSTUN, KO, JUMP }
 
 signal health_changed(current: float, maximum: float)
 signal state_changed(previous: State, current: State)
@@ -28,6 +28,11 @@ const DODGE_COOLDOWN_FRAMES := 30
 const FLASH_FRAMES := 6
 ## Pendant un étourdissement, le corps glisse davantage : le recul reste visible.
 const STUN_FRICTION_FACTOR := 0.35
+## Physique du saut (Mission 013) : hauteur max ~1,14 m, durée en l'air ~0,60 s à 60 Hz.
+const JUMP_VELOCITY := 7.8  ## m/s (impulsion verticale initiale)
+const JUMP_GRAVITY := 26.0  ## m/s² (gravité aérienne réactive, sans flottement)
+const JUMP_TAKEOFF_SPEED_FACTOR := 0.85  ## part de max_speed au décollage directionnel
+const GROUND_EPSILON := 0.02  ## tolérance verticale de détection du sol (m)
 
 @export var display_name: String = "Combattant"
 @export var max_health: float = 100.0
@@ -68,6 +73,7 @@ var _parry_armed: bool = false
 var _next_parry_frame: int = 0
 var _buffered_attack: AttackData
 var _buffer_frames: int = 0
+var _was_airborne: bool = false
 var _spawn_position: Vector3
 var _visual: FighterVisual
 
@@ -98,6 +104,7 @@ func reset_for_round() -> void:
 	current_attack = null
 	_buffered_attack = null
 	_buffer_frames = 0
+	_was_airborne = false
 	_freeze_frames = 0
 	_stun_frames = 0
 	_dodge_cooldown = 0
@@ -138,16 +145,31 @@ func _physics_process(delta: float) -> void:
 			_process_block(delta)
 		State.DODGE:
 			_process_dodge()
+		State.JUMP:
+			_process_jump(delta)
 		State.HITSTUN, State.BLOCKSTUN:
 			_process_stun(delta)
 		State.KO:
 			velocity.x = motor.compute_velocity_x(velocity.x, 0.0, delta, mass_kg)
 
-	if not is_on_floor():
+	var airborne := state == State.JUMP or global_position.y > GROUND_EPSILON or velocity.y > 0.0
+	if airborne:
+		_was_airborne = true
+		velocity.y -= JUMP_GRAVITY * delta
+	elif not is_on_floor():
 		velocity.y -= _gravity * delta
 	velocity.z = 0.0
 	move_and_slide()
+	if global_position.y < 0.0:
+		global_position.y = 0.0
+		velocity.y = maxf(0.0, velocity.y)
 	global_position.z = 0.0
+	if _was_airborne and is_grounded() and (state != State.JUMP or _state_frame >= 1):
+		global_position.y = 0.0
+		velocity.y = 0.0
+		_was_airborne = false
+		if state == State.JUMP:
+			_transition_to(State.IDLE)
 	_update_visuals()
 
 
@@ -169,6 +191,14 @@ func is_parrying() -> bool:
 
 func is_attacking() -> bool:
 	return state == State.ATTACK
+
+
+func is_jumping() -> bool:
+	return state == State.JUMP
+
+
+func is_grounded() -> bool:
+	return is_on_floor() or (global_position.y <= GROUND_EPSILON and velocity.y <= 0.0)
 
 
 ## Vrai pendant la récupération d'une attaque : le combattant est punissable.
@@ -228,7 +258,7 @@ func apply_freeze(frames: int) -> void:
 # --- Traitement des états ----------------------------------------------------------------
 
 func _capture_buffered_attack() -> void:
-	if state == State.KO:
+	if state == State.KO or state == State.JUMP:
 		return
 	if _intent.attack_heavy and heavy_attack != null:
 		_buffered_attack = heavy_attack
@@ -243,7 +273,9 @@ func _capture_buffered_attack() -> void:
 
 
 func _process_free(delta: float) -> void:
-	var action := state_machine.resolve_free_action(_intent, _dodge_cooldown == 0, _buffered_attack != null)
+	var action := state_machine.resolve_free_action(
+		_intent, _dodge_cooldown == 0, _buffered_attack != null, is_grounded()
+	)
 	match action:
 		State.DODGE:
 			_start_dodge()
@@ -253,6 +285,9 @@ func _process_free(delta: float) -> void:
 			return
 		State.ATTACK:
 			_start_attack(_buffered_attack)
+			return
+		State.JUMP:
+			_start_jump()
 			return
 	velocity.x = motor.compute_velocity_x(velocity.x, _intent.move_axis, delta, mass_kg)
 	_transition_to(State.WALK if absf(velocity.x) > 0.05 else State.IDLE)
@@ -322,9 +357,26 @@ func _process_dodge() -> void:
 		_transition_to(State.IDLE)
 
 
+func _start_jump() -> void:
+	if not is_grounded() or not state_machine.can_transition_to(State.JUMP):
+		return
+	_buffered_attack = null
+	_buffer_frames = 0
+	velocity.y = JUMP_VELOCITY
+	if absf(_intent.move_axis) > 0.1:
+		var takeoff_vx := clampf(_intent.move_axis, -1.0, 1.0) * motor.max_speed * JUMP_TAKEOFF_SPEED_FACTOR
+		if signf(velocity.x) != signf(takeoff_vx) or absf(velocity.x) < absf(takeoff_vx):
+			velocity.x = takeoff_vx
+	_transition_to(State.JUMP)
+
+
+func _process_jump(delta: float) -> void:
+	velocity.x = motor.compute_air_velocity_x(velocity.x, _intent.move_axis, delta, mass_kg)
+
+
 func _process_stun(delta: float) -> void:
 	velocity.x = move_toward(velocity.x, 0.0, motor.deceleration * STUN_FRICTION_FACTOR * delta)
-	if _state_frame >= _stun_frames:
+	if _state_frame >= _stun_frames and is_grounded():
 		_transition_to(State.IDLE)
 
 
@@ -348,6 +400,8 @@ func _on_state_machine_changed(previous: int, current: int) -> void:
 		_buffer_frames = 0
 		_parry_armed = false
 		_stun_frames = 0
+		if velocity.y > 0.0:
+			velocity.y = 0.0
 	state_changed.emit(previous as State, current as State)
 
 

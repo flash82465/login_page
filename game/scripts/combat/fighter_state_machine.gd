@@ -14,18 +14,19 @@ extends RefCounted
 signal state_changed(previous: int, current: int)
 signal posture_changed(previous: Posture, current: Posture)
 
-enum State { IDLE, WALK, ATTACK, BLOCK, DODGE, HITSTUN, BLOCKSTUN, KO }
-enum Posture { STANDING, KO }
+enum State { IDLE, WALK, ATTACK, BLOCK, DODGE, HITSTUN, BLOCKSTUN, KO, JUMP }
+enum Posture { STANDING, AIR, KO }
 
 ## Priorité des actions volontaires depuis un état libre (du plus prioritaire au moins prioritaire).
 const FREE_ACTION_PRIORITY: Array[int] = [
 	State.DODGE,
 	State.BLOCK,
 	State.ATTACK,
+	State.JUMP,
 ]
 
 ## Règles déclaratives par état : posture, capacités et transitions autorisées.
-## Les futurs états (JUMP, CROUCH, KNOCKDOWN, GETUP) s'ajoutent ici sans réécrire la machine.
+## Les futurs états (CROUCH, KNOCKDOWN, GETUP) s'ajoutent ici sans réécrire la machine.
 const STATE_RULES := {
 	State.IDLE: {
 		"posture": Posture.STANDING,
@@ -37,6 +38,7 @@ const STATE_RULES := {
 			State.ATTACK,
 			State.BLOCK,
 			State.DODGE,
+			State.JUMP,
 			State.HITSTUN,
 			State.KO,
 		],
@@ -51,6 +53,7 @@ const STATE_RULES := {
 			State.ATTACK,
 			State.BLOCK,
 			State.DODGE,
+			State.JUMP,
 			State.HITSTUN,
 			State.KO,
 		],
@@ -115,6 +118,17 @@ const STATE_RULES := {
 		"update_facing": false,
 		"accepts_input_actions": false,
 		"transitions": [],
+	},
+	State.JUMP: {
+		"posture": Posture.AIR,
+		"free_move": false,
+		"update_facing": false,
+		"accepts_input_actions": false,
+		"transitions": [
+			State.IDLE,
+			State.HITSTUN,
+			State.KO,
+		],
 	},
 }
 
@@ -188,7 +202,7 @@ func reset() -> void:
 
 ## Résout la priorité des actions volontaires dans un état libre (IDLE / WALK).
 ## Retourne l'état d'action à engager, ou -1 si le combattant reste en mouvement libre.
-func resolve_free_action(intent: FighterIntent, can_dodge: bool, has_buffered_attack: bool) -> int:
+func resolve_free_action(intent: FighterIntent, can_dodge: bool, has_buffered_attack: bool, can_jump: bool = false) -> int:
 	if not accepts_input_actions():
 		return -1
 	for action in FREE_ACTION_PRIORITY:
@@ -202,6 +216,9 @@ func resolve_free_action(intent: FighterIntent, can_dodge: bool, has_buffered_at
 			State.ATTACK:
 				if has_buffered_attack and can_transition_to(State.ATTACK):
 					return State.ATTACK
+			State.JUMP:
+				if intent.jump and can_jump and can_transition_to(State.JUMP):
+					return State.JUMP
 	return -1
 
 

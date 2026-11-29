@@ -68,6 +68,13 @@ func _ready() -> void:
 	await _test_state_machine_action_priorities()
 	await _test_state_machine_clean_exits_and_visual_sync()
 	await _test_state_machine_ai_stability_and_valid_transitions()
+	# Mission 013 — système de saut
+	await _test_jump_physics_arc_and_from_idle_walk()
+	await _test_jump_no_double_jump_hold_and_rapid_taps()
+	await _test_jump_air_horizontal_movement_and_arena_bounds()
+	await _test_jump_interactions_with_combat_states_and_reset()
+	await _test_jump_touch_controls_visual_and_camera()
+	await _test_jump_ai_stability_and_normal_combat()
 	var total := _passed + _failed
 	if _failed == 0:
 		print("TESTS OK %d/%d" % [_passed, total])
@@ -1610,4 +1617,466 @@ func _test_state_machine_ai_stability_and_valid_transitions() -> void:
 	_check(a.global_position.z == 0.0 and b.global_position.z == 0.0, "dérive Z détectée pendant le combat IA")
 	await _close(m)
 	_end()
+
+
+# --- Mission 013 : système de saut ---------------------------------------------------------
+
+func _button_rect(button: TouchScreenButton) -> Rect2:
+	var origin: Vector2 = button.get_global_transform_with_canvas().origin
+	return Rect2(origin, button.texture_normal.get_size())
+
+
+func _test_jump_physics_arc_and_from_idle_walk() -> void:
+	_begin("Mission 013 : saut depuis IDLE et WALK, impulsion, montée, apex, descente, retour au sol, Z = 0")
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var ca = _ctrl(a)
+	var postures: Array[Array] = []
+	a.posture_changed.connect(func(prev: FighterStateMachine.Posture, curr: FighterStateMachine.Posture) -> void:
+		postures.append([prev, curr])
+	)
+
+	# 1. Saut depuis IDLE : impulsion initiale, montée, apex, descente, retour au sol, IDLE.
+	await _frames(3)
+	var start_x := a.global_position.x
+	ca.press_jump()
+	await _frames(1)
+	_check(a.state == Fighter.State.JUMP and a.is_jumping(), "saut depuis IDLE non déclenché (state=%d)" % a.state)
+	_check(a.get_posture() == FighterStateMachine.Posture.AIR, "posture AIR attendue en saut")
+	_check(a.velocity.y > 6.5 and a.global_position.y > 0.05,
+		"impulsion initiale insuffisante (vy=%.2f, y=%.3f)" % [a.velocity.y, a.global_position.y])
+
+	var saw_ascent := false
+	var saw_apex := false
+	var saw_descent := false
+	var prev_vy := a.velocity.y
+	var max_y := a.global_position.y
+	var min_y := a.global_position.y
+	var max_abs_z := absf(a.global_position.z)
+	var air_frames := 1
+	for _i in 60:
+		await _frames(1)
+		max_y = maxf(max_y, a.global_position.y)
+		min_y = minf(min_y, a.global_position.y)
+		max_abs_z = maxf(max_abs_z, absf(a.global_position.z))
+		if a.state == Fighter.State.JUMP:
+			air_frames += 1
+			if a.velocity.y > 0.5:
+				saw_ascent = true
+			if prev_vy > 0.0 and a.velocity.y <= 0.0:
+				saw_apex = true
+			if a.velocity.y < -0.5:
+				saw_descent = true
+			prev_vy = a.velocity.y
+		else:
+			break
+
+	_check(saw_ascent and saw_apex and saw_descent,
+		"phases du saut incomplètes (montée=%s, apex=%s, descente=%s)" % [saw_ascent, saw_apex, saw_descent])
+	_check(max_y >= 0.9 and max_y <= 1.4, "hauteur maximale incohérente (%.3f m)" % max_y)
+	_check(min_y >= 0.0, "passage sous le sol détecté (min_y=%.4f)" % min_y)
+	_check(air_frames >= 28 and air_frames <= 45, "durée du saut hors plage raisonnable (%d frames)" % air_frames)
+	_check(a.state == Fighter.State.IDLE and a.get_posture() == FighterStateMachine.Posture.STANDING,
+		"retour en IDLE / STANDING manqué à l'atterrissage (state=%d)" % a.state)
+	_check(a.is_grounded() and is_equal_approx(a.global_position.y, 0.0),
+		"retour au sol imprécis (y=%.4f, grounded=%s)" % [a.global_position.y, a.is_grounded()])
+	_check(absf(a.global_position.x - start_x) < 0.05,
+		"un saut neutre ne doit pas dériver horizontalement (dx=%.3f)" % (a.global_position.x - start_x))
+	_check(max_abs_z == 0.0 and a.velocity.z == 0.0, "dérive Z détectée pendant le saut (%.4f)" % max_abs_z)
+	_check(postures.size() == 2
+		and postures[0] == [FighterStateMachine.Posture.STANDING, FighterStateMachine.Posture.AIR]
+		and postures[1] == [FighterStateMachine.Posture.AIR, FighterStateMachine.Posture.STANDING],
+		"signaux posture_changed incohérents : %s" % [postures])
+
+	# 2. Saut depuis WALK : transition WALK -> JUMP, arc avant, retour au sol propre.
+	ca.move_axis = -1.0
+	await _frames(8)
+	_check(a.state == Fighter.State.WALK, "WALK attendu avant saut en marche (state=%d)" % a.state)
+	var walk_x := a.global_position.x
+	ca.press_jump()
+	await _frames(1)
+	_check(a.state == Fighter.State.JUMP and a.velocity.x < -1.0,
+		"saut depuis WALK non déclenché ou élan perdu (state=%d, vx=%.2f)" % [a.state, a.velocity.x])
+	ca.move_axis = 0.0
+	for _i in 60:
+		await _frames(1)
+		if a.state != Fighter.State.JUMP:
+			break
+	_check(a.state == Fighter.State.IDLE and a.is_grounded() and is_equal_approx(a.global_position.y, 0.0),
+		"atterrissage après saut depuis WALK incomplet (state=%d, y=%.4f)" % [a.state, a.global_position.y])
+	_check(a.global_position.x < walk_x - 0.5,
+		"le saut depuis WALK devrait avancer sur son élan (dx=%.2f)" % (a.global_position.x - walk_x))
+	await _close(m)
+	_end()
+
+
+func _test_jump_no_double_jump_hold_and_rapid_taps() -> void:
+	_begin("Mission 013 : pas de double saut ni saut en l'air, maintien sans rebond, pressions répétées propres")
+	# 1. Impossible de double-sauter pendant montée, apex et descente (ScriptedController).
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var ca = _ctrl(a)
+	await _frames(2)
+	ca.press_jump()
+	await _frames(6)
+	var vy_mid_ascent := a.velocity.y
+	var frame_mid := a.get_state_frame()
+	ca.press_jump()
+	await _frames(1)
+	_check(a.velocity.y < vy_mid_ascent and a.get_state_frame() == frame_mid + 1,
+		"double saut accepté en montée (vy=%.2f vs %.2f)" % [a.velocity.y, vy_mid_ascent])
+	await _frames(14)  # phase descendante
+	var vy_desc := a.velocity.y
+	ca.press_jump()
+	await _frames(1)
+	_check(a.velocity.y < vy_desc, "double saut accepté en descente (vy=%.2f vs %.2f)" % [a.velocity.y, vy_desc])
+	# Impossibilité de sauter en l'air via la machine à états (can_jump = false).
+	var sm := FighterStateMachine.new()
+	var jump_intent := FighterIntent.new()
+	jump_intent.jump = true
+	_check(sm.resolve_free_action(jump_intent, true, false, false) == -1,
+		"resolve_free_action ne devrait pas autoriser JUMP lorsque can_jump = false")
+	await _close(m)
+
+	# 2. Input maintenu + pressions répétées via le vrai PlayerInputController (action move_up).
+	var m2 = await _new_match(false, true)
+	var p: Fighter = m2.fighter_a
+	var jump_starts := [0]
+	p.state_changed.connect(func(_prev: Fighter.State, curr: Fighter.State) -> void:
+		if curr == Fighter.State.JUMP:
+			jump_starts[0] += 1
+	)
+	await _frames(2)
+	Input.action_press(&"move_up")
+	await _frames(90)  # largement plus long que 2 sauts complets (~36 frames chacun)
+	_check(jump_starts[0] == 1, "maintenir move_up ne doit déclencher qu'un seul saut (observé=%d)" % jump_starts[0])
+	_check(p.state == Fighter.State.IDLE and p.is_grounded(),
+		"après un saut avec touche maintenue, le combattant doit rester au sol en IDLE")
+	Input.action_release(&"move_up")
+	await _frames(3)
+
+	# Pressions rapides en l'air puis nouvelle pression après retour au sol.
+	Input.action_press(&"move_up")
+	await _frames(2)
+	Input.action_release(&"move_up")
+	for _tap in 4:
+		await _frames(3)
+		Input.action_press(&"move_up")
+		await _frames(1)
+		Input.action_release(&"move_up")
+	await _frames(40)
+	_check(jump_starts[0] == 2,
+		"des pressions rapides en l'air ne doivent pas déclencher de double saut (observé=%d)" % jump_starts[0])
+	_check(p.state == Fighter.State.IDLE and p.is_grounded(), "retour au sol attendu après pressions rapides")
+
+	# Nouveau saut propre après retour complet au sol.
+	Input.action_press(&"move_up")
+	await _frames(2)
+	Input.action_release(&"move_up")
+	_check(jump_starts[0] == 3 and p.state == Fighter.State.JUMP,
+		"un nouveau saut doit être possible après retour complet au sol (observé=%d)" % jump_starts[0])
+	await _close(m2)
+	_end()
+
+
+func _test_jump_air_horizontal_movement_and_arena_bounds() -> void:
+	_begin("Mission 013 : mobilité horizontale modérée en l'air et respect des limites de l'arène")
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var b: Fighter = m.fighter_b
+	var ca = _ctrl(a)
+	_place(a, -3.0)
+	_place(b, 4.0)
+	await _frames(2)
+
+	# 1. Saut directionnel + contrôle modéré en vol (sans dépasser max_speed).
+	var x0 := a.global_position.x
+	ca.move_axis = 1.0
+	ca.press_jump()
+	var max_air_vx := 0.0
+	for _i in 45:
+		await _frames(1)
+		max_air_vx = maxf(max_air_vx, absf(a.velocity.x))
+		if a.state != Fighter.State.JUMP:
+			break
+	ca.move_axis = 0.0
+	var dx_forward := a.global_position.x - x0
+	_check(dx_forward > 0.7 and dx_forward < 2.2,
+		"portée horizontale du saut avant hors plage raisonnable (dx=%.2f m)" % dx_forward)
+	_check(max_air_vx <= a.motor.max_speed + 0.05,
+		"vitesse horizontale aérienne supérieure à max_speed (%.2f > %.2f)" % [max_air_vx, a.motor.max_speed])
+
+	# 2. Réajustement en plein vol depuis un saut neutre.
+	await _frames(15)
+	var x_neutral := a.global_position.x
+	ca.move_axis = 0.0
+	ca.press_jump()
+	await _frames(5)
+	ca.move_axis = -1.0
+	for _i in 45:
+		await _frames(1)
+		if a.state != Fighter.State.JUMP:
+			break
+	ca.move_axis = 0.0
+	_check(a.global_position.x < x_neutral - 0.25 and a.global_position.x > x_neutral - 1.5,
+		"réajustement horizontal aérien insuffisant ou excessif (dx=%.2f m)" % (a.global_position.x - x_neutral))
+
+	# 3. Limites de l'arène pendant un saut contre le mur gauche.
+	await _frames(15)
+	_place(a, -m.ARENA_HALF_WIDTH)
+	await _frames(2)
+	ca.move_axis = -1.0
+	ca.press_jump()
+	var out_of_bounds := false
+	for _i in 45:
+		await _frames(1)
+		if absf(a.global_position.x) > m.ARENA_HALF_WIDTH + 0.01 or a.global_position.z != 0.0:
+			out_of_bounds = true
+		if a.state != Fighter.State.JUMP:
+			break
+	ca.move_axis = 0.0
+	_check(not out_of_bounds, "le saut contre un mur a dépassé les limites de l'arène ou dérivé en Z")
+	await _close(m)
+	_end()
+
+
+func _test_jump_interactions_with_combat_states_and_reset() -> void:
+	_begin("Mission 013 : interactions JUMP avec ATTACK, BLOCK, DODGE, HITSTUN, KO, reset et règles FSM")
+	# 1. Matrice FSM des transitions interdites impliquant JUMP.
+	var sm := FighterStateMachine.new()
+	for non_free in [
+		FighterStateMachine.State.ATTACK, FighterStateMachine.State.BLOCK,
+		FighterStateMachine.State.DODGE, FighterStateMachine.State.HITSTUN,
+		FighterStateMachine.State.BLOCKSTUN, FighterStateMachine.State.KO,
+		FighterStateMachine.State.JUMP,
+	]:
+		_check(not FighterStateMachine.is_transition_allowed(non_free, FighterStateMachine.State.JUMP),
+			"transition interdite %d -> JUMP autorisée dans STATE_RULES" % non_free)
+	for forbidden_from_jump in [
+		FighterStateMachine.State.WALK, FighterStateMachine.State.ATTACK,
+		FighterStateMachine.State.BLOCK, FighterStateMachine.State.DODGE,
+		FighterStateMachine.State.BLOCKSTUN, FighterStateMachine.State.JUMP,
+	]:
+		_check(not FighterStateMachine.is_transition_allowed(FighterStateMachine.State.JUMP, forbidden_from_jump),
+			"transition interdite JUMP -> %d autorisée dans STATE_RULES" % forbidden_from_jump)
+
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var b: Fighter = m.fighter_b
+	var ca = _ctrl(a)
+	_place(a, -3.0)
+	_place(b, 3.0)
+	await _frames(2)
+
+	# 2. ATTACK bloque le saut ; attaquer en l'air ne déclenche ni attaque aérienne ni attaque fantôme.
+	ca.press_light()
+	await _frames(1)
+	_check(a.state == Fighter.State.ATTACK, "ATTACK attendu")
+	ca.press_jump()
+	await _frames(2)
+	_check(a.state == Fighter.State.ATTACK and a.is_grounded(), "JUMP ne doit pas interrompre ATTACK")
+	await _frames(a.light_attack.total_frames() + 2)
+
+	ca.press_jump()
+	await _frames(8)
+	_check(a.state == Fighter.State.JUMP, "JUMP attendu")
+	ca.press_light()
+	ca.press_heavy()
+	ca.block = true
+	ca.press_dodge()
+	await _frames(6)
+	_check(a.state == Fighter.State.JUMP and not a.is_attacking() and not a.is_blocking(),
+		"ATTACK/BLOCK/DODGE ne doivent pas se déclencher en l'air (state=%d)" % a.state)
+	ca.block = false
+	for _i in 40:
+		await _frames(1)
+		if a.state != Fighter.State.JUMP:
+			break
+	await _frames(2)
+	_check(a.state == Fighter.State.IDLE and not a.is_attacking(),
+		"une attaque pressée en l'air ne doit pas se déclencher à l'atterrissage")
+
+	# 3. BLOCK et DODGE empêchent le saut.
+	ca.block = true
+	await _frames(2)
+	_check(a.state == Fighter.State.BLOCK, "BLOCK attendu")
+	ca.press_jump()
+	await _frames(2)
+	_check(a.state == Fighter.State.BLOCK, "JUMP ne doit pas interrompre BLOCK")
+	ca.block = false
+	await _frames(2)
+	ca.press_dodge()
+	await _frames(2)
+	_check(a.state == Fighter.State.DODGE, "DODGE attendu")
+	ca.press_jump()
+	await _frames(2)
+	_check(a.state == Fighter.State.DODGE, "JUMP ne doit pas interrompre DODGE")
+	await _frames(Fighter.DODGE_FRAMES + 10)
+
+	# 4. HITSTUN en l'air : retombe proprement au sol et revient en IDLE.
+	ca.press_jump()
+	await _frames(10)
+	_check(a.state == Fighter.State.JUMP and a.global_position.y > 0.5, "en l'air attendu avant HITSTUN")
+	a.apply_hit(5.0, 10, -2.0, false)
+	_check(a.state == Fighter.State.HITSTUN, "HITSTUN attendu après coup en l'air")
+	for _i in 50:
+		await _frames(1)
+		if a.state == Fighter.State.IDLE:
+			break
+	_check(a.state == Fighter.State.IDLE and a.is_grounded() and is_equal_approx(a.global_position.y, 0.0),
+		"HITSTUN en l'air n'a pas ramené proprement au sol en IDLE (state=%d, y=%.3f)" % [a.state, a.global_position.y])
+
+	# 5. KO en l'air : coupe la montée, retombe au sol et reste en KO.
+	ca.press_jump()
+	await _frames(5)
+	_check(a.state == Fighter.State.JUMP and a.velocity.y > 1.0, "phase ascendante attendue avant KO")
+	a.apply_hit(a.max_health + 10.0, 12, -2.5, false)
+	_check(a.state == Fighter.State.KO and a.get_posture() == FighterStateMachine.Posture.KO and a.velocity.y <= 0.0,
+		"KO en l'air doit couper l'impulsion ascendante (state=%d, vy=%.2f)" % [a.state, a.velocity.y])
+	await _frames(40)
+	_check(a.state == Fighter.State.KO and a.is_grounded() and is_equal_approx(a.global_position.y, 0.0),
+		"après KO en l'air, le combattant doit retomber au sol et rester KO (state=%d, y=%.3f)" % [a.state, a.global_position.y])
+
+	# 6. reset_for_round() en plein saut : restaure sol, IDLE et posture STANDING.
+	a.reset_for_round()
+	await _frames(2)
+	ca.press_jump()
+	await _frames(10)
+	_check(a.state == Fighter.State.JUMP and a.global_position.y > 0.5, "en l'air attendu avant reset_for_round")
+	a.reset_for_round()
+	_check(a.state == Fighter.State.IDLE and a.get_posture() == FighterStateMachine.Posture.STANDING
+		and is_equal_approx(a.global_position.y, 0.0) and a.velocity == Vector3.ZERO,
+		"reset_for_round() en plein saut n'a pas restauré sol/IDLE/STANDING")
+	await _close(m)
+	_end()
+
+
+func _test_jump_touch_controls_visual_and_camera() -> void:
+	_begin("Mission 013 : bouton tactile Saut, synchro visuelle (capsule/silhouette) et cadrage caméra")
+	var m = await _new_match(false, true)
+	var a: Fighter = m.fighter_a
+	var left_pad: Control = m.get_node("Interface/TouchControls/LeftPad")
+	var right_pad: Control = m.get_node("Interface/TouchControls/RightPad")
+	var jump_btn: TouchScreenButton = left_pad.get_node_or_null("Jump")
+	var move_left: TouchScreenButton = left_pad.get_node("MoveLeft")
+	var move_right: TouchScreenButton = left_pad.get_node("MoveRight")
+	_check(jump_btn != null and jump_btn.visible, "bouton tactile LeftPad/Jump manquant ou invisible")
+	_check(jump_btn.action == "move_up" and not jump_btn.passby_press,
+		"Jump doit être relié à move_up avec passby_press = false")
+
+	# Aucun chevauchement avec MoveLeft, MoveRight et les boutons d'attaque/défense.
+	var jump_rect := _button_rect(jump_btn)
+	_check(not jump_rect.intersects(_button_rect(move_left)) and not jump_rect.intersects(_button_rect(move_right)),
+		"le bouton Jump chevauche MoveLeft ou MoveRight")
+	for child in right_pad.get_children():
+		var rb := child as TouchScreenButton
+		if rb != null:
+			_check(not jump_rect.intersects(_button_rect(rb)), "le bouton Jump chevauche %s" % rb.name)
+
+	# Glisser entre MoveLeft et MoveRight ne déclenche pas de saut.
+	_touch(0, _button_center(move_left), true)
+	await _frames(3)
+	_drag(0, _button_center(move_left), _button_center(move_right))
+	await _frames(3)
+	_check(a.state != Fighter.State.JUMP, "glisser entre les flèches a déclenché un saut involontaire")
+	_touch(0, _button_center(move_right), false)
+	await _frames(15)
+
+	# Tap tactile sur Jump + maintien prolongé = un seul saut ; vérifier visuel et caméra à l'apex.
+	var jump_center := _button_center(jump_btn)
+	var jump_count := [0]
+	a.state_changed.connect(func(_p: Fighter.State, c: Fighter.State) -> void:
+		if c == Fighter.State.JUMP:
+			jump_count[0] += 1
+	)
+	_touch(0, jump_center, true)
+	await _frames(3)
+	_check(a.state == Fighter.State.JUMP, "tap tactile sur Jump n'a pas déclenché le saut")
+
+	var visual := a.get_node("Visual")
+	var rise_angles := PackedFloat64Array()
+	if visual is CapsuleVisual:
+		_check((visual as Node3D).scale.y > 1.0, "étirement capsule attendu en montée")
+	elif visual is SilhouetteVisual:
+		var sv := visual as SilhouetteVisual
+		_check(sv.current_animation() == &"saut", "animation silhouette &'saut' attendue en montée")
+		rise_angles = sv.bone_angles().duplicate()
+
+	await _frames(14)  # proche de l'apex
+	var head_top := a.global_position + Vector3(0.0, 1.8, 0.0)
+	var cam: FightCamera = m.camera
+	var viewport_rect := get_viewport().get_visible_rect()
+	var projected := cam.unproject_position(head_top)
+	_check(not cam.is_position_behind(head_top) and projected.y >= 0.0 and projected.y <= viewport_rect.size.y,
+		"tête hors écran à l'apex du saut (projected=%s, viewport=%s)" % [projected, viewport_rect.size])
+	if visual is SilhouetteVisual:
+		_check((visual as SilhouetteVisual).lowest_point_global() > 0.5,
+			"pieds de la silhouette non décollés du sol à l'apex")
+
+	await _frames(10)  # descente
+	if visual is SilhouetteVisual:
+		var desc_angles := (visual as SilhouetteVisual).bone_angles()
+		var max_diff := 0.0
+		for i in mini(rise_angles.size(), desc_angles.size()):
+			max_diff = maxf(max_diff, absf(rise_angles[i] - desc_angles[i]))
+		_check(max_diff > 0.05, "pose de descente identique à la montée (diff=%.3f)" % max_diff)
+
+	await _frames(45)  # bouton toujours maintenu après atterrissage
+	_check(jump_count[0] == 1 and a.state == Fighter.State.IDLE,
+		"maintenir le bouton tactile Jump ne doit déclencher qu'un saut (count=%d, state=%d)" % [jump_count[0], a.state])
+	if visual is CapsuleVisual:
+		_check(is_equal_approx((visual as Node3D).scale.y, 1.0), "échelle capsule non restaurée à l'atterrissage")
+	elif visual is SilhouetteVisual:
+		_check((visual as SilhouetteVisual).current_animation() == &"locomotion",
+			"animation silhouette non revenue à locomotion après atterrissage")
+	_touch(0, jump_center, false)
+	await _frames(3)
+	await _close(m)
+	_end()
+
+
+func _test_jump_ai_stability_and_normal_combat() -> void:
+	_begin("Mission 013 : stabilité de l'IA face à un joueur qui saute et validité des transitions")
+	var m = await _new_match(true, false)
+	var a: Fighter = m.fighter_a
+	var b: Fighter = m.fighter_b
+	var ca = _ctrl(a)
+	var ai: AIController = b.controller
+	ai.rng_seed = 20261119
+	ai.reset()
+
+	var invalid: Array[String] = []
+	for f: Fighter in [a, b]:
+		f.state_changed.connect(func(previous: Fighter.State, current: Fighter.State) -> void:
+			if not FighterStateMachine.is_transition_allowed(previous, current):
+				invalid.append("%s: %d -> %d" % [f.display_name, previous, current])
+		)
+
+	var jumps_done := 0
+	var max_air_streak := 0
+	var air_streak := 0
+	for frame in 300:
+		if frame % 55 == 5 and a.is_grounded() and (a.state == Fighter.State.IDLE or a.state == Fighter.State.WALK):
+			ca.move_axis = 1.0 if frame % 110 == 5 else -1.0
+			ca.press_jump()
+			jumps_done += 1
+		else:
+			ca.move_axis = 0.0
+		await _frames(1)
+		if a.state == Fighter.State.JUMP:
+			air_streak += 1
+			max_air_streak = maxi(max_air_streak, air_streak)
+		else:
+			air_streak = 0
+		if m.match_over:
+			break
+
+	_check(jumps_done >= 3, "pas assez de sauts simulés face à l'IA (%d)" % jumps_done)
+	_check(invalid.is_empty(), "transitions illégales face à l'IA : %s" % [invalid])
+	_check(max_air_streak <= 45, "combattant resté bloqué en l'air (%d frames)" % max_air_streak)
+	_check(a.global_position.z == 0.0 and b.global_position.z == 0.0, "dérive Z détectée face à l'IA")
+	_check(b.global_position.is_finite() and a.global_position.is_finite(), "position non finie détectée")
+	await _close(m)
+	_end()
+
 

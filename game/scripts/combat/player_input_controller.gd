@@ -7,7 +7,7 @@ extends FighterController
 ## perdu entre deux frames de physique, quel que soit le rythme d'affichage du téléphone.
 ## Le déplacement et la garde, eux, restent actifs tant que le doigt est posé.
 
-const TAP_ACTIONS: Array[StringName] = [&"attack_light", &"attack_heavy", &"dodge"]
+const TAP_ACTIONS: Array[StringName] = [&"attack_light", &"attack_heavy", &"dodge", &"move_up"]
 
 var _latched: Dictionary = {}
 var _was_pressed: Dictionary = {}
@@ -24,6 +24,7 @@ func read_intent(_fighter: Fighter, intent: FighterIntent) -> void:
 	intent.attack_light = _consume(&"attack_light")
 	intent.attack_heavy = _consume(&"attack_heavy")
 	intent.dodge = _consume(&"dodge")
+	intent.jump = _consume(&"move_up")
 
 
 ## Oublie les appuis mémorisés (par exemple pendant l'écran de victoire). Un bouton encore

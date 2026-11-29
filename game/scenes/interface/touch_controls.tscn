@@ -1,4 +1,4 @@
-[gd_scene load_steps=7 format=3]
+[gd_scene load_steps=8 format=3]
 
 [ext_resource type="Texture2D" path="res://assets/ui/btn_left.svg" id="1_left"]
 [ext_resource type="Texture2D" path="res://assets/ui/btn_right.svg" id="2_right"]
@@ -6,6 +6,7 @@
 [ext_resource type="Texture2D" path="res://assets/ui/btn_heavy.svg" id="4_heavy"]
 [ext_resource type="Texture2D" path="res://assets/ui/btn_block.svg" id="5_block"]
 [ext_resource type="Texture2D" path="res://assets/ui/btn_dodge.svg" id="6_dodge"]
+[ext_resource type="Texture2D" path="res://assets/ui/btn_up.svg" id="7_up"]
 
 [node name="TouchControls" type="Control"]
 layout_mode = 3
@@ -39,6 +40,11 @@ position = Vector2(150, 24)
 texture_normal = ExtResource("2_right")
 passby_press = true
 action = "move_right"
+
+[node name="Jump" type="TouchScreenButton" parent="LeftPad"]
+position = Vector2(75, -104)
+texture_normal = ExtResource("7_up")
+action = "move_up"
 
 [node name="RightPad" type="Control" parent="."]
 layout_mode = 1

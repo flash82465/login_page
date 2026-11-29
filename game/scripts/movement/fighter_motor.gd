@@ -7,6 +7,10 @@ extends Node
 @export var acceleration: float = 18.0  ## m/s² pour un combattant de 80 kg
 @export var deceleration: float = 24.0  ## m/s² pour un combattant de 80 kg
 @export var reference_mass_kg: float = 80.0
+## Contrôle horizontal modéré en l'air (Mission 013) : préserve l'arc de saut sans zig-zag excessif.
+@export var air_control_factor: float = 0.35
+@export var air_drag_factor: float = 0.15
+@export var air_max_speed_factor: float = 0.9
 
 
 func compute_velocity_x(current: float, axis: float, delta: float, mass_kg: float) -> float:
@@ -14,3 +18,12 @@ func compute_velocity_x(current: float, axis: float, delta: float, mass_kg: floa
 	var target := clampf(axis, -1.0, 1.0) * max_speed
 	var rate := (acceleration if absf(axis) > 0.01 else deceleration) * mass_factor
 	return move_toward(current, target, rate * delta)
+
+
+func compute_air_velocity_x(current: float, axis: float, delta: float, mass_kg: float) -> float:
+	var mass_factor := clampf(reference_mass_kg / maxf(mass_kg, 1.0), 0.5, 1.5)
+	var air_max := max_speed * air_max_speed_factor
+	if absf(axis) > 0.01:
+		var target := clampf(axis, -1.0, 1.0) * air_max
+		return move_toward(current, target, acceleration * air_control_factor * mass_factor * delta)
+	return move_toward(current, 0.0, deceleration * air_drag_factor * mass_factor * delta)

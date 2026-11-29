@@ -56,10 +56,25 @@ func update_visual(fighter: Fighter) -> void:
 		lean = 0.25
 	elif fighter.state == Fighter.State.KO:
 		lean = 1.35
+	elif fighter.state == Fighter.State.JUMP:
+		if fighter.velocity.y > 0.5:
+			lean = -0.08
+		elif fighter.velocity.y < -0.5:
+			lean = 0.06
 	_arm_pivot.position.x = arm_x
 	_arm_pivot.scale = Vector3(arm_scale, arm_scale, arm_scale)
 	rotation.z = lean
-	scale.y = 0.85 if fighter.is_invulnerable() and fighter.state == Fighter.State.DODGE else 1.0
+	if fighter.is_invulnerable() and fighter.state == Fighter.State.DODGE:
+		scale.y = 0.85
+	elif fighter.state == Fighter.State.JUMP:
+		if fighter.velocity.y > 0.5:
+			scale.y = 1.06
+		elif fighter.velocity.y < -0.5:
+			scale.y = 0.96
+		else:
+			scale.y = 0.94
+	else:
+		scale.y = 1.0
 	_shield.visible = fighter.is_blocking()
 	if _flash_frames > 0:
 		_flash_frames -= 1
