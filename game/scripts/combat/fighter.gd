@@ -11,6 +11,7 @@ enum State { IDLE, WALK, ATTACK, BLOCK, DODGE, HITSTUN, BLOCKSTUN, KO }
 
 signal health_changed(current: float, maximum: float)
 signal state_changed(previous: State, current: State)
+signal posture_changed(previous: FighterStateMachine.Posture, current: FighterStateMachine.Posture)
 signal knocked_out(fighter: Fighter)
 signal attack_started(fighter: Fighter, attack: AttackData)
 
@@ -40,7 +41,13 @@ const STUN_FRICTION_FACTOR := 0.35
 var controller: FighterController
 var opponent: Fighter
 var health: float = 0.0
-var state: State = State.IDLE
+var state_machine := FighterStateMachine.new()
+var state: State:
+	get:
+		return state_machine.current_state as State
+var posture: FighterStateMachine.Posture:
+	get:
+		return state_machine.posture
 var facing: float = 1.0  ## +1 = regarde vers +X, -1 = regarde vers -X.
 var input_enabled: bool = true
 var current_attack: AttackData
@@ -49,7 +56,9 @@ var current_attack_id: int = 0
 var _intent := FighterIntent.new()
 var _gravity: float = float(ProjectSettings.get_setting("physics/3d/default_gravity", 9.8))
 var _frame: int = 0
-var _state_frame: int = 0
+var _state_frame: int:
+	get:
+		return state_machine.state_frame
 var _freeze_frames: int = 0
 var _stun_frames: int = 0
 var _dodge_dir: float = 0.0
@@ -70,6 +79,8 @@ func _ready() -> void:
 	_spawn_position = global_position
 	health = max_health
 	add_to_group(&"fighters")
+	state_machine.state_changed.connect(_on_state_machine_changed)
+	state_machine.posture_changed.connect(_on_posture_changed)
 	hitbox.owner_fighter = self
 	for child in $Hurtboxes.get_children():
 		if child is Hurtbox:
@@ -96,7 +107,7 @@ func reset_for_round() -> void:
 	_parry_armed = false
 	_next_parry_frame = 0
 	hitbox.deactivate()
-	_enter(State.IDLE)
+	state_machine.reset()
 	health_changed.emit(health, max_health)
 	_update_visuals()
 
@@ -113,16 +124,17 @@ func _physics_process(delta: float) -> void:
 	if _dodge_cooldown > 0:
 		_dodge_cooldown -= 1
 	_capture_buffered_attack()
-	_state_frame += 1
+	state_machine.advance_frame()
+
+	if state_machine.allows_facing_update():
+		_update_facing()
 
 	match state:
 		State.IDLE, State.WALK:
-			_update_facing()
 			_process_free(delta)
 		State.ATTACK:
 			_process_attack(delta)
 		State.BLOCK:
-			_update_facing()
 			_process_block(delta)
 		State.DODGE:
 			_process_dodge()
@@ -139,7 +151,7 @@ func _physics_process(delta: float) -> void:
 	_update_visuals()
 
 
-# --- Questions posées par le système de dégâts -------------------------------------------
+# --- Questions posées par le système de dégâts et la machine à états ---------------------
 
 func is_invulnerable() -> bool:
 	if state == State.KO:
@@ -165,6 +177,18 @@ func is_recovering() -> bool:
 		and _state_frame > current_attack.startup_frames + current_attack.active_frames
 
 
+func can_move() -> bool:
+	return state_machine.allows_free_movement()
+
+
+func can_transition_to(next: State) -> bool:
+	return state_machine.can_transition_to(next)
+
+
+func get_posture() -> FighterStateMachine.Posture:
+	return state_machine.posture
+
+
 # --- Conséquences appliquées par le système de dégâts ------------------------------------
 
 func apply_hit(damage: float, stun_frames: int, knockback_velocity: float, blocked: bool) -> void:
@@ -179,20 +203,22 @@ func apply_hit(damage: float, stun_frames: int, knockback_velocity: float, block
 		_flash(Color(1.0, 0.3, 0.25))
 	if health <= 0.0:
 		velocity.x = knockback_velocity * 1.5
-		_enter(State.KO)
+		_transition_to(State.KO)
 		knocked_out.emit(self)
 		return
-	_stun_frames = stun_frames
-	_enter(State.BLOCKSTUN if blocked else State.HITSTUN)
+	_stun_frames = maxi(0, stun_frames)
+	_transition_to(State.BLOCKSTUN if blocked else State.HITSTUN)
 
 
 func apply_parry_stagger(stun_frames: int) -> void:
+	if state == State.KO:
+		return
 	hitbox.deactivate()
 	current_attack = null
-	_stun_frames = stun_frames
+	_stun_frames = maxi(0, stun_frames)
 	velocity.x = -facing * 1.5
 	_flash(Color(1.0, 1.0, 0.85))
-	_enter(State.HITSTUN)
+	_transition_to(State.HITSTUN)
 
 
 func apply_freeze(frames: int) -> void:
@@ -217,25 +243,29 @@ func _capture_buffered_attack() -> void:
 
 
 func _process_free(delta: float) -> void:
-	if _intent.dodge and _dodge_cooldown == 0:
-		_start_dodge()
-		return
-	if _intent.block:
-		_start_block()
-		return
-	if _buffered_attack != null:
-		_start_attack(_buffered_attack)
-		return
+	var action := state_machine.resolve_free_action(_intent, _dodge_cooldown == 0, _buffered_attack != null)
+	match action:
+		State.DODGE:
+			_start_dodge()
+			return
+		State.BLOCK:
+			_start_block()
+			return
+		State.ATTACK:
+			_start_attack(_buffered_attack)
+			return
 	velocity.x = motor.compute_velocity_x(velocity.x, _intent.move_axis, delta, mass_kg)
-	_enter(State.WALK if absf(velocity.x) > 0.05 else State.IDLE)
+	_transition_to(State.WALK if absf(velocity.x) > 0.05 else State.IDLE)
 
 
 func _start_attack(attack: AttackData) -> void:
+	if attack == null or not state_machine.can_transition_to(State.ATTACK):
+		return
 	current_attack = attack
 	current_attack_id += 1
 	_buffered_attack = null
 	_buffer_frames = 0
-	_enter(State.ATTACK)
+	_transition_to(State.ATTACK)
 	attack_started.emit(self, attack)
 
 
@@ -243,7 +273,7 @@ func _process_attack(delta: float) -> void:
 	velocity.x = motor.compute_velocity_x(velocity.x, 0.0, delta, mass_kg)
 	var attack := current_attack
 	if attack == null:
-		_enter(State.IDLE)
+		_transition_to(State.IDLE)
 		return
 	var first_active := attack.startup_frames + 1
 	var last_active := attack.startup_frames + attack.active_frames
@@ -255,44 +285,47 @@ func _process_attack(delta: float) -> void:
 		hitbox.deactivate()
 	# hitbox.scan() peut avoir déclenché une parade adverse qui interrompt cette attaque.
 	if state == State.ATTACK and _state_frame >= attack.total_frames():
-		hitbox.deactivate()
-		current_attack = null
-		_enter(State.IDLE)
+		_transition_to(State.IDLE)
 
 
 func _start_block() -> void:
+	if not state_machine.can_transition_to(State.BLOCK):
+		return
 	_block_started_frame = _frame
 	_parry_armed = _frame >= _next_parry_frame
 	if _parry_armed:
 		_next_parry_frame = _frame + PARRY_REARM_FRAMES
-	_enter(State.BLOCK)
+	_transition_to(State.BLOCK)
 
 
 func _process_block(delta: float) -> void:
 	velocity.x = motor.compute_velocity_x(velocity.x, 0.0, delta, mass_kg)
-	if _intent.dodge and _dodge_cooldown == 0:
+	var next := state_machine.resolve_block_action(_intent, _dodge_cooldown == 0)
+	if next == State.DODGE:
 		_start_dodge()
-	elif not _intent.block:
-		_enter(State.IDLE)
+	elif next == State.IDLE:
+		_transition_to(State.IDLE)
 
 
 func _start_dodge() -> void:
+	if not state_machine.can_transition_to(State.DODGE):
+		return
 	_dodge_dir = signf(_intent.move_axis) if absf(_intent.move_axis) > 0.3 else -facing
 	_dodge_cooldown = DODGE_COOLDOWN_FRAMES
-	_enter(State.DODGE)
+	_transition_to(State.DODGE)
 
 
 func _process_dodge() -> void:
 	var t := float(_state_frame) / DODGE_FRAMES
 	velocity.x = _dodge_dir * DODGE_SPEED * (1.0 - 0.7 * t)
 	if _state_frame >= DODGE_FRAMES:
-		_enter(State.IDLE)
+		_transition_to(State.IDLE)
 
 
 func _process_stun(delta: float) -> void:
 	velocity.x = move_toward(velocity.x, 0.0, motor.deceleration * STUN_FRICTION_FACTOR * delta)
 	if _state_frame >= _stun_frames:
-		_enter(State.IDLE)
+		_transition_to(State.IDLE)
 
 
 func _update_facing() -> void:
@@ -304,13 +337,33 @@ func _update_facing() -> void:
 	rotation.y = 0.0 if facing > 0.0 else PI
 
 
-func _enter(next: State) -> void:
-	if next == state:
-		return
-	var previous := state
-	state = next
-	_state_frame = 0
-	state_changed.emit(previous, next)
+func _transition_to(next: State) -> bool:
+	return state_machine.transition_to(next)
+
+
+func _on_state_machine_changed(previous: int, current: int) -> void:
+	_on_exit_state(previous as State)
+	if current == State.KO:
+		_buffered_attack = null
+		_buffer_frames = 0
+		_parry_armed = false
+		_stun_frames = 0
+	state_changed.emit(previous as State, current as State)
+
+
+func _on_exit_state(previous: State) -> void:
+	match previous:
+		State.ATTACK:
+			hitbox.deactivate()
+			current_attack = null
+		State.BLOCK:
+			_parry_armed = false
+		State.HITSTUN, State.BLOCKSTUN:
+			_stun_frames = 0
+
+
+func _on_posture_changed(previous: FighterStateMachine.Posture, current: FighterStateMachine.Posture) -> void:
+	posture_changed.emit(previous, current)
 
 
 func _flash(color: Color) -> void:
@@ -322,7 +375,7 @@ func _flash(color: Color) -> void:
 
 ## Frame courante dans l'état (lecture seule, pour les visuels).
 func get_state_frame() -> int:
-	return _state_frame
+	return state_machine.state_frame
 
 
 func _setup_visual() -> void:

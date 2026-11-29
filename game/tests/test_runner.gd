@@ -62,6 +62,12 @@ func _ready() -> void:
 	await _test_game_starts_with_pantins_and_toggles()
 	# Mission 012 — retrait propre du déplacement Z et préservation du couloir horizontal V0.5.0
 	await _test_depth_removed_and_horizontal_locked()
+	# Mission 015 — machine à états et postures
+	await _test_state_machine_transitions_and_postures()
+	await _test_state_machine_forbids_invalid_transitions()
+	await _test_state_machine_action_priorities()
+	await _test_state_machine_clean_exits_and_visual_sync()
+	await _test_state_machine_ai_stability_and_valid_transitions()
 	var total := _passed + _failed
 	if _failed == 0:
 		print("TESTS OK %d/%d" % [_passed, total])
@@ -1282,3 +1288,326 @@ func _test_depth_removed_and_horizontal_locked() -> void:
 	VisualSettings.clear()
 	await _frames(2)
 	_end()
+
+
+# --- Mission 015 : machine à états et postures ---------------------------------------------
+
+func _test_state_machine_transitions_and_postures() -> void:
+	_begin("Mission 015 : transitions normales, parité d'énumération, postures et remise à zéro de manche")
+	# 1. Parité exacte entre Fighter.State et FighterStateMachine.State (compatibilité trace V0.5.0).
+	_check(Fighter.State.keys() == FighterStateMachine.State.keys(),
+		"les noms d'états Fighter.State et FighterStateMachine.State divergent")
+	for key in Fighter.State.keys():
+		_check(int(Fighter.State[key]) == int(FighterStateMachine.State[key]),
+			"valeur numérique divergente pour l'état %s" % key)
+	# 2. Transitions normales de la machine à états autonome et suivi des postures.
+	var sm := FighterStateMachine.new()
+	var posture_events: Array[Array] = []
+	sm.posture_changed.connect(func(prev: FighterStateMachine.Posture, curr: FighterStateMachine.Posture) -> void:
+		posture_events.append([prev, curr])
+	)
+	_check(sm.current_state == FighterStateMachine.State.IDLE and sm.posture == FighterStateMachine.Posture.STANDING,
+		"état ou posture initiale incorrecte")
+	var valid_paths := [
+		[FighterStateMachine.State.WALK, FighterStateMachine.State.IDLE],
+		[FighterStateMachine.State.ATTACK, FighterStateMachine.State.IDLE],
+		[FighterStateMachine.State.BLOCK, FighterStateMachine.State.IDLE],
+		[FighterStateMachine.State.BLOCK, FighterStateMachine.State.DODGE, FighterStateMachine.State.IDLE],
+		[FighterStateMachine.State.DODGE, FighterStateMachine.State.IDLE],
+		[FighterStateMachine.State.HITSTUN, FighterStateMachine.State.IDLE],
+		[FighterStateMachine.State.BLOCK, FighterStateMachine.State.BLOCKSTUN, FighterStateMachine.State.IDLE],
+	]
+	for path in valid_paths:
+		for target in path:
+			_check(sm.transition_to(target), "transition autorisée refusée vers %d depuis %d" % [target, sm.current_state])
+			_check(sm.current_state == target and sm.state_frame == 0,
+				"état ou state_frame incorrect après transition vers %d" % target)
+			_check(sm.posture == FighterStateMachine.Posture.STANDING,
+				"posture attendue STANDING pour l'état actif %d" % target)
+	_check(sm.transition_to(FighterStateMachine.State.KO), "transition IDLE -> KO refusée")
+	_check(sm.posture == FighterStateMachine.Posture.KO, "posture attendue KO en état KO")
+	sm.reset()
+	_check(sm.current_state == FighterStateMachine.State.IDLE and sm.posture == FighterStateMachine.Posture.STANDING,
+		"reset() ne restaure pas IDLE / STANDING")
+	_check(posture_events.size() == 2
+		and posture_events[0] == [FighterStateMachine.Posture.STANDING, FighterStateMachine.Posture.KO]
+		and posture_events[1] == [FighterStateMachine.Posture.KO, FighterStateMachine.Posture.STANDING],
+		"signal posture_changed incohérent : %s" % [posture_events])
+	# 3. Intégration sur un Fighter réel : accès lecture, _state_frame et reset_for_round().
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var fighter_postures: Array[Array] = []
+	a.posture_changed.connect(func(prev: FighterStateMachine.Posture, curr: FighterStateMachine.Posture) -> void:
+		fighter_postures.append([prev, curr])
+	)
+	_check(a.get_posture() == FighterStateMachine.Posture.STANDING and a.posture == FighterStateMachine.Posture.STANDING,
+		"posture initiale du Fighter incorrecte")
+	_check(a.can_transition_to(Fighter.State.WALK) and not a.can_transition_to(Fighter.State.BLOCKSTUN),
+		"can_transition_to() incohérent depuis IDLE")
+	await _frames(3)
+	_check(int(a.get("_state_frame")) == a.get_state_frame() and a.get_state_frame() > 0,
+		"propriété _state_frame désynchronisée de get_state_frame()")
+	a.apply_hit(a.max_health + 10.0, 12, -2.0, false)
+	_check(a.state == Fighter.State.KO and a.get_posture() == FighterStateMachine.Posture.KO,
+		"KO non reflété sur le Fighter")
+	a.reset_for_round()
+	_check(a.state == Fighter.State.IDLE and a.get_posture() == FighterStateMachine.Posture.STANDING and a.get_state_frame() == 0,
+		"reset_for_round() ne réinitialise pas l'état/posture du Fighter")
+	_check(fighter_postures.size() == 2, "posture_changed non relayé par Fighter : %d" % fighter_postures.size())
+	await _close(m)
+	_end()
+
+
+func _test_state_machine_forbids_invalid_transitions() -> void:
+	_begin("Mission 015 : transitions interdites bloquées, KO irréversible hors reset, anti-oscillation")
+	var sm := FighterStateMachine.new()
+	var emitted := [0]
+	sm.state_changed.connect(func(_p: int, _c: int) -> void:
+		emitted[0] += 1
+	)
+	# Auto-transition refusée sans remise à zéro de state_frame ni signal parasite.
+	sm.advance_frame()
+	sm.advance_frame()
+	var frame_before := sm.state_frame
+	_check(not sm.transition_to(FighterStateMachine.State.IDLE), "auto-transition IDLE -> IDLE acceptée")
+	_check(sm.state_frame == frame_before and emitted[0] == 0,
+		"auto-transition a réinitialisé state_frame ou émis state_changed")
+
+	# Matrice des transitions interdites par état.
+	var forbidden := {
+		FighterStateMachine.State.IDLE: [FighterStateMachine.State.IDLE, FighterStateMachine.State.BLOCKSTUN],
+		FighterStateMachine.State.WALK: [FighterStateMachine.State.WALK, FighterStateMachine.State.BLOCKSTUN],
+		FighterStateMachine.State.ATTACK: [
+			FighterStateMachine.State.WALK, FighterStateMachine.State.ATTACK,
+			FighterStateMachine.State.BLOCK, FighterStateMachine.State.DODGE,
+			FighterStateMachine.State.BLOCKSTUN,
+		],
+		FighterStateMachine.State.BLOCK: [
+			FighterStateMachine.State.WALK, FighterStateMachine.State.ATTACK,
+			FighterStateMachine.State.BLOCK, FighterStateMachine.State.HITSTUN,
+		],
+		FighterStateMachine.State.DODGE: [
+			FighterStateMachine.State.WALK, FighterStateMachine.State.ATTACK,
+			FighterStateMachine.State.BLOCK, FighterStateMachine.State.DODGE,
+			FighterStateMachine.State.BLOCKSTUN,
+		],
+		FighterStateMachine.State.HITSTUN: [
+			FighterStateMachine.State.WALK, FighterStateMachine.State.ATTACK,
+			FighterStateMachine.State.BLOCK, FighterStateMachine.State.DODGE,
+			FighterStateMachine.State.HITSTUN, FighterStateMachine.State.BLOCKSTUN,
+		],
+		FighterStateMachine.State.BLOCKSTUN: [
+			FighterStateMachine.State.WALK, FighterStateMachine.State.ATTACK,
+			FighterStateMachine.State.BLOCK, FighterStateMachine.State.DODGE,
+			FighterStateMachine.State.HITSTUN, FighterStateMachine.State.BLOCKSTUN,
+		],
+		FighterStateMachine.State.KO: [
+			FighterStateMachine.State.IDLE, FighterStateMachine.State.WALK,
+			FighterStateMachine.State.ATTACK, FighterStateMachine.State.BLOCK,
+			FighterStateMachine.State.DODGE, FighterStateMachine.State.HITSTUN,
+			FighterStateMachine.State.BLOCKSTUN, FighterStateMachine.State.KO,
+		],
+	}
+	for from_state in forbidden:
+		sm.reset()
+		if from_state == FighterStateMachine.State.BLOCKSTUN:
+			sm.transition_to(FighterStateMachine.State.BLOCK)
+		if from_state != FighterStateMachine.State.IDLE:
+			_check(sm.transition_to(from_state), "préparation vers état %d impossible" % from_state)
+		sm.advance_frame()
+		var kept_frame := sm.state_frame
+		var before_emits: int = emitted[0]
+		for to_state in forbidden[from_state]:
+			_check(not sm.can_transition_to(to_state),
+				"can_transition_to(%d -> %d) devrait être faux" % [from_state, to_state])
+			_check(not sm.transition_to(to_state),
+				"transition interdite %d -> %d acceptée" % [from_state, to_state])
+			_check(sm.current_state == from_state and sm.state_frame == kept_frame,
+				"état ou state_frame altéré après refus %d -> %d" % [from_state, to_state])
+		_check(emitted[0] == before_emits, "state_changed émis malgré transitions interdites depuis %d" % from_state)
+	_end()
+
+
+func _test_state_machine_action_priorities() -> void:
+	_begin("Mission 015 : priorités d'actions simultanées (DODGE > BLOCK > ATTACK > WALK, HEAVY > LIGHT)")
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var ca = _ctrl(a)
+	# 1. Tous les inputs simultanés depuis IDLE : DODGE gagne.
+	ca.move_axis = 1.0
+	ca.block = true
+	ca.press_light()
+	ca.press_heavy()
+	ca.press_dodge()
+	await _frames(1)
+	_check(a.state == Fighter.State.DODGE, "DODGE doit primer sur BLOCK/ATTACK/WALK (état=%d)" % a.state)
+	# 2. Pendant DODGE, les autres actions ne l'interrompent pas.
+	ca.block = true
+	ca.press_light()
+	await _frames(5)
+	_check(a.state == Fighter.State.DODGE, "une action volontaire a interrompu DODGE")
+	# Attente fin de DODGE (toujours en cooldown d'esquive : 30 - 20 = 10 frames restantes).
+	ca.move_axis = 0.0
+	ca.block = false
+	await _frames(Fighter.DODGE_FRAMES)
+	_check(a.state == Fighter.State.IDLE, "DODGE n'est pas revenu en IDLE")
+	# 3. Esquive en cooldown : BLOCK prime sur ATTACK + WALK.
+	ca.move_axis = 1.0
+	ca.block = true
+	ca.press_heavy()
+	ca.press_dodge()
+	await _frames(1)
+	_check(a.state == Fighter.State.BLOCK, "BLOCK doit primer sur ATTACK/WALK quand DODGE est en cooldown (état=%d)" % a.state)
+	# 4. Depuis BLOCK, une fois le cooldown terminé, DODGE interrompt la garde.
+	ca.move_axis = 0.0
+	await _frames(Fighter.DODGE_COOLDOWN_FRAMES)
+	_check(a.state == Fighter.State.BLOCK, "la garde maintenue ne devrait pas se rompre seule")
+	ca.press_dodge()
+	await _frames(1)
+	_check(a.state == Fighter.State.DODGE, "DODGE doit interrompre BLOCK")
+	ca.block = false
+	await _frames(Fighter.DODGE_FRAMES)
+	_check(a.state == Fighter.State.IDLE, "retour en IDLE attendu à la fin exacte de l'esquive depuis garde")
+	await _frames(15)
+	_check(a.state == Fighter.State.IDLE, "retour en IDLE attendu après décélération de l'esquive")
+	# 5. HEAVY prime sur LIGHT lorsque pressés simultanément, et ATTACK bloque les autres actions volontaires.
+	ca.press_light()
+	ca.press_heavy()
+	await _frames(1)
+	_check(a.state == Fighter.State.ATTACK and a.current_attack == a.heavy_attack,
+		"HEAVY doit primer sur LIGHT")
+	ca.move_axis = 1.0
+	ca.block = true
+	ca.press_dodge()
+	await _frames(4)
+	_check(a.state == Fighter.State.ATTACK, "une action volontaire a interrompu ATTACK")
+	ca.move_axis = 0.0
+	ca.block = false
+	await _frames(a.heavy_attack.total_frames() + 2)
+	# 6. Pendant HITSTUN et KO, aucune commande volontaire ne change l'état.
+	a.apply_hit(5.0, 14, -1.0, false)
+	_check(a.state == Fighter.State.HITSTUN, "HITSTUN attendu")
+	ca.move_axis = 1.0
+	ca.block = true
+	ca.press_dodge()
+	ca.press_heavy()
+	await _frames(5)
+	_check(a.state == Fighter.State.HITSTUN, "une commande volontaire a interrompu HITSTUN")
+	a.apply_hit(a.max_health, 10, -2.0, false)
+	_check(a.state == Fighter.State.KO, "KO attendu")
+	ca.press_dodge()
+	ca.press_light()
+	await _frames(10)
+	_check(a.state == Fighter.State.KO, "une commande a fait sortir le combattant de KO")
+	await _close(m)
+	_end()
+
+
+func _test_state_machine_clean_exits_and_visual_sync() -> void:
+	_begin("Mission 015 : sorties d'état propres, aucun état bloqué, nettoyage hitbox/garde et synchro visuelle")
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var b: Fighter = m.fighter_b
+	var ca = _ctrl(a)
+	var cb = _ctrl(b)
+	_place(a, -0.5)
+	_place(b, 0.5)
+	await _frames(2)
+
+	# 1. can_move() vrai en IDLE/WALK, faux dans les états engagés.
+	_check(a.can_move(), "can_move() devrait être vrai en IDLE")
+	ca.move_axis = 1.0
+	await _frames(4)
+	_check(a.state == Fighter.State.WALK and a.can_move(), "can_move() devrait être vrai en WALK")
+	ca.move_axis = 0.0
+	await _frames(20)
+
+	# 2. Sortie naturelle d'ATTACK : hitbox désactivée, current_attack == null, retour IDLE.
+	_place(a, -3.0)
+	_place(b, 3.0)
+	await _frames(2)
+	ca.press_light()
+	await _frames(1)
+	_check(a.state == Fighter.State.ATTACK and not a.can_move(), "ATTACK attendu avec can_move() == false")
+	await _frames(a.light_attack.total_frames() + 1)
+	_check(a.state == Fighter.State.IDLE and not a.hitbox.is_active() and a.current_attack == null,
+		"sortie naturelle d'ATTACK incomplète (state=%d, hitbox=%s)" % [a.state, a.hitbox.is_active()])
+
+	# 3. Interruption d'ATTACK pendant les frames actives (parade) : hitbox coupée et retour IDLE après HITSTUN.
+	_place(a, -0.45)
+	_place(b, 0.45)
+	await _frames(2)
+	ca.press_light()
+	await _frames(a.light_attack.startup_frames)
+	cb.block = true
+	await _frames(2)
+	_check(a.state == Fighter.State.HITSTUN and not a.can_move(), "l'attaquant paré doit passer en HITSTUN")
+	_check(not a.hitbox.is_active() and a.current_attack == null,
+		"la hitbox ou current_attack n'a pas été nettoyé à la sortie forcée d'ATTACK")
+	cb.block = false
+	await _frames(DamageService.PARRY_FREEZE_FRAMES + DamageService.PARRY_STAGGER_FRAMES + 5)
+	_check(a.state == Fighter.State.IDLE and b.state == Fighter.State.IDLE,
+		"états bloqués après parade (A=%d, B=%d)" % [a.state, b.state])
+
+	# 4. Sortie de BLOCK et de BLOCKSTUN + synchronisation visuelle (Capsule et Silhouette).
+	cb.block = true
+	await _frames(Fighter.PARRY_WINDOW_FRAMES + 3)
+	_check(b.state == Fighter.State.BLOCK and not b.can_move(), "BLOCK attendu")
+	var visual_b := b.get_node("Visual")
+	if visual_b is CapsuleVisual:
+		_check((visual_b.get_node("Shield") as MeshInstance3D).visible, "bouclier capsule non visible en BLOCK")
+	elif visual_b is SilhouetteVisual:
+		_check((visual_b as SilhouetteVisual).current_animation() == &"garde", "animation silhouette non synchronisée en BLOCK")
+	ca.press_light()
+	await _frames(a.light_attack.startup_frames + a.light_attack.active_frames + 1)
+	_check(b.state == Fighter.State.BLOCKSTUN and not b.can_move(), "BLOCKSTUN attendu après coup bloqué")
+	cb.block = false
+	await _frames(a.light_attack.hitstop_frames + a.light_attack.blockstun_frames + 4)
+	_check(b.state == Fighter.State.IDLE and not b.is_parrying(), "sortie de BLOCKSTUN vers IDLE ou nettoyage parade manqué")
+	if visual_b is CapsuleVisual:
+		_check(not (visual_b.get_node("Shield") as MeshInstance3D).visible, "bouclier capsule resté visible après BLOCK")
+	elif visual_b is SilhouetteVisual:
+		_check((visual_b as SilhouetteVisual).current_animation() != &"garde", "animation garde restée figée après sortie de BLOCK")
+
+	await _close(m)
+	_end()
+
+
+func _test_state_machine_ai_stability_and_valid_transitions() -> void:
+	_begin("Mission 015 : stabilité IA contre IA et validité exhaustive des transitions en combat réel")
+	var m = await _new_match(false, false)
+	var a: Fighter = m.fighter_a
+	var b: Fighter = m.fighter_b
+	var ai_a := AIController.new()
+	ai_a.rng_seed = 101
+	m.add_child(ai_a)
+	a.controller = ai_a
+	var ai_b: AIController = b.controller
+	ai_b.rng_seed = 202
+	ai_b.reset()
+
+	var invalid_transitions: Array[String] = []
+	var transition_count := [0]
+	for f: Fighter in [a, b]:
+		f.state_changed.connect(func(previous: Fighter.State, current: Fighter.State) -> void:
+			transition_count[0] += 1
+			if not FighterStateMachine.is_transition_allowed(previous, current):
+				invalid_transitions.append("%s: %d -> %d" % [f.display_name, previous, current])
+		)
+
+	var max_timed_state_frame := 0
+	for _i in 600:
+		await _frames(1)
+		for f: Fighter in [a, b]:
+			if f.state in [Fighter.State.ATTACK, Fighter.State.DODGE, Fighter.State.HITSTUN, Fighter.State.BLOCKSTUN]:
+				max_timed_state_frame = maxi(max_timed_state_frame, f.get_state_frame())
+		if m.match_over:
+			break
+
+	_check(transition_count[0] >= 20, "trop peu de transitions observées en combat IA vs IA (%d)" % transition_count[0])
+	_check(invalid_transitions.is_empty(), "transitions illégales détectées : %s" % [invalid_transitions])
+	_check(max_timed_state_frame <= 60, "état temporisé bloqué trop longtemps (%d frames)" % max_timed_state_frame)
+	_check(a.global_position.z == 0.0 and b.global_position.z == 0.0, "dérive Z détectée pendant le combat IA")
+	await _close(m)
+	_end()
+
