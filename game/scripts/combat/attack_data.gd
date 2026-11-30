@@ -23,7 +23,50 @@ enum Height { HIGH, MID, LOW }
 @export var knockback: float = 1.8
 ## Échelle de la pose provisoire du bras pendant l'attaque.
 @export var arm_scale: float = 1.0
+## Volume de frappe dans le repère local du combattant (+X avant, +Y haut, Z = 0).
+## Valeurs par défaut identiques à la géométrie de référence de fighter.tscn.
+@export var hitbox_offset: Vector3 = Vector3(0.55, 1.25, 0.0)
+@export var hitbox_size: Vector3 = Vector3(0.45, 0.6, 0.3)
 
 
 func total_frames() -> int:
 	return startup_frames + active_frames + recovery_frames
+
+
+func first_active_frame() -> int:
+	return startup_frames + 1
+
+
+func last_active_frame() -> int:
+	return startup_frames + active_frames
+
+
+func is_high() -> bool:
+	return height == Height.HIGH
+
+
+func is_mid() -> bool:
+	return height == Height.MID
+
+
+func is_low() -> bool:
+	return height == Height.LOW
+
+
+func preferred_body_zone() -> StringName:
+	match height:
+		Height.HIGH:
+			return &"head"
+		Height.LOW:
+			return &"legs"
+		_:
+			return &"torso"
+
+
+func hitbox_volume() -> float:
+	return maxf(0.0, hitbox_size.x) * maxf(0.0, hitbox_size.y) * maxf(0.0, hitbox_size.z)
+
+
+func hitbox_y_bounds() -> Vector2:
+	var half_y := maxf(0.0, hitbox_size.y) * 0.5
+	return Vector2(hitbox_offset.y - half_y, hitbox_offset.y + half_y)

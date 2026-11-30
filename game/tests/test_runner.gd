@@ -81,6 +81,12 @@ func _ready() -> void:
 	await _test_crouch_interactions_attack_block_dodge_hitstun_ko_reset()
 	await _test_crouch_touch_controls_and_visual_sync()
 	await _test_crouch_ai_stability_and_no_regression()
+	# Mission 017 — classification des attaques, hitboxes dynamiques et hurtboxes par posture
+	await _test_attack_data_classification_and_reference_values()
+	await _test_dynamic_hitbox_independence_and_pre_active_configuration()
+	await _test_hitbox_height_detection_hits_and_misses()
+	await _test_hurtbox_posture_profiles_interruptions_and_reset()
+	await _test_hitbox_height_vs_crouch_hurtbox_geometry()
 	var total := _passed + _failed
 	if _failed == 0:
 		print("TESTS OK %d/%d" % [_passed, total])
@@ -2463,6 +2469,337 @@ func _test_crouch_ai_stability_and_no_regression() -> void:
 	_check(a.global_position.is_finite() and b.global_position.is_finite(), "position non finie détectée")
 	await _close(m)
 	_end()
+
+
+# --- Mission 017 : classification des attaques, hitboxes dynamiques et hurtboxes ----------
+
+func _make_test_attack(
+	id: StringName,
+	attack_type: AttackData.AttackType,
+	height: AttackData.Height,
+	offset: Vector3,
+	size: Vector3
+) -> AttackData:
+	var a := AttackData.new()
+	a.id = id
+	a.attack_type = attack_type
+	a.height = height
+	a.startup_frames = 5
+	a.active_frames = 3
+	a.recovery_frames = 8
+	a.force = 20.0
+	a.hitstun_frames = 10
+	a.blockstun_frames = 6
+	a.hitstop_frames = 2
+	a.knockback = 1.5
+	a.hitbox_offset = offset
+	a.hitbox_size = size
+	return a
+
+
+func _test_attack_data_classification_and_reference_values() -> void:
+	_begin("Mission 017 : classification AttackData, helpers et valeurs de référence light/heavy")
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var light := a.light_attack
+	var heavy := a.heavy_attack
+
+	# 1. Valeurs de référence exactes conservées sur light_attack et heavy_attack.
+	_check(light.id == &"light" and light.attack_type == AttackData.AttackType.BLUNT and light.is_mid(),
+		"classification de light_attack inattendue")
+	_check(heavy.id == &"heavy" and heavy.attack_type == AttackData.AttackType.HEAVY and heavy.is_mid(),
+		"classification de heavy_attack inattendue")
+	_check(light.preferred_body_zone() == &"torso" and heavy.preferred_body_zone() == &"torso",
+		"zone prioritaire attendue &'torso' pour MID")
+	_check(_same_v3(light.hitbox_offset, Vector3(0.55, 1.25, 0.0)) and _same_v3(light.hitbox_size, Vector3(0.45, 0.6, 0.3)),
+		"volume hitbox de référence light_attack modifié")
+	_check(_same_v3(heavy.hitbox_offset, Vector3(0.55, 1.25, 0.0)) and _same_v3(heavy.hitbox_size, Vector3(0.45, 0.6, 0.3)),
+		"volume hitbox de référence heavy_attack modifié")
+	_check(is_equal_approx(light.hitbox_volume(), 0.45 * 0.6 * 0.3),
+		"volume calculé incorrect (%.5f)" % light.hitbox_volume())
+	_check(is_equal_approx(light.hitbox_y_bounds().x, 0.95) and is_equal_approx(light.hitbox_y_bounds().y, 1.55),
+		"bornes Y de light_attack incorrectes : %s" % light.hitbox_y_bounds())
+	_check(light.first_active_frame() == 6 and light.last_active_frame() == 8 and light.total_frames() == 18,
+		"helpers de timing light_attack incorrects")
+	_check(heavy.first_active_frame() == 15 and heavy.last_active_frame() == 18 and heavy.total_frames() == 40,
+		"helpers de timing heavy_attack incorrects")
+
+	# 2. Classification HIGH / MID / LOW sur AttackData personnalisées.
+	var high_atk := _make_test_attack(&"test_high", AttackData.AttackType.SLASH, AttackData.Height.HIGH,
+		Vector3(0.55, 1.62, 0.0), Vector3(0.45, 0.28, 0.30))
+	var low_atk := _make_test_attack(&"test_low", AttackData.AttackType.PIERCE, AttackData.Height.LOW,
+		Vector3(0.55, 0.30, 0.0), Vector3(0.48, 0.34, 0.30))
+	_check(high_atk.is_high() and not high_atk.is_mid() and not high_atk.is_low() and high_atk.preferred_body_zone() == &"head",
+		"helpers HIGH incohérents")
+	_check(low_atk.is_low() and not low_atk.is_mid() and not low_atk.is_high() and low_atk.preferred_body_zone() == &"legs",
+		"helpers LOW incohérents")
+	_check(is_equal_approx(high_atk.hitbox_y_bounds().x, 1.48) and is_equal_approx(high_atk.hitbox_y_bounds().y, 1.76),
+		"bornes Y HIGH incorrectes")
+	_check(is_equal_approx(low_atk.hitbox_y_bounds().x, 0.13) and is_equal_approx(low_atk.hitbox_y_bounds().y, 0.47),
+		"bornes Y LOW incorrectes")
+	await _close(m)
+	_end()
+
+
+func _test_dynamic_hitbox_independence_and_pre_active_configuration() -> void:
+	_begin("Mission 017 : hitboxes dynamiques indépendantes par combattant, configurées avant frames actives et réinitialisées")
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var b: Fighter = m.fighter_b
+	var ca = _ctrl(a)
+	_place(a, -3.0)
+	_place(b, 3.0)
+	await _frames(2)
+
+	# 1. Les Shape3D des hitboxes de FighterA et FighterB doivent être strictement indépendantes.
+	_check(a.hitbox.get_collision_shape() != b.hitbox.get_collision_shape(),
+		"FighterA et FighterB partagent la même instance BoxShape3D de hitbox")
+
+	# 2. Configuration appliquée dès la frame 0 (avant first_active_frame), sans affecter FighterB.
+	var custom := _make_test_attack(&"test_reach", AttackData.AttackType.SLASH, AttackData.Height.LOW,
+		Vector3(0.70, 0.32, 0.0), Vector3(0.60, 0.28, 0.30))
+	var default_offset := b.hitbox.get_hitbox_offset()
+	var default_size := b.hitbox.get_hitbox_size()
+	a.light_attack = custom
+	ca.press_light()
+	await _frames(1)
+	_check(a.state == Fighter.State.ATTACK and not a.hitbox.is_active(),
+		"l'attaque doit être en startup (avant frames actives)")
+	_check(_same_v3(a.hitbox.get_hitbox_offset(), custom.hitbox_offset)
+		and _same_v3(a.hitbox.get_hitbox_size(), custom.hitbox_size),
+		"hitbox de FighterA non configurée avant frames actives (offset=%s, size=%s)" % [a.hitbox.get_hitbox_offset(), a.hitbox.get_hitbox_size()])
+	_check(is_equal_approx(a.hitbox.get_hitbox_volume(), custom.hitbox_volume()),
+		"volume actif de hitbox incohérent")
+	_check(_same_v3(b.hitbox.get_hitbox_offset(), default_offset)
+		and _same_v3(b.hitbox.get_hitbox_size(), default_size),
+		"modifier la hitbox de FighterA a altéré celle de FighterB")
+
+	# 3. Sortie naturelle -> restauration de la géométrie par défaut.
+	await _frames(custom.total_frames() + 1)
+	_check(a.state == Fighter.State.IDLE and _same_v3(a.hitbox.get_hitbox_offset(), default_offset)
+		and _same_v3(a.hitbox.get_hitbox_size(), default_size),
+		"hitbox non restaurée après sortie naturelle d'ATTACK")
+
+	# 4. Interruption forcée par HITSTUN -> restauration immédiate de la hitbox par défaut.
+	ca.press_light()
+	await _frames(2)
+	_check(_same_v3(a.hitbox.get_hitbox_offset(), custom.hitbox_offset), "hitbox custom attendue avant interruption")
+	a.apply_hit(5.0, 10, -1.0, false)
+	_check(a.state == Fighter.State.HITSTUN and not a.hitbox.is_active()
+		and _same_v3(a.hitbox.get_hitbox_offset(), default_offset)
+		and _same_v3(a.hitbox.get_hitbox_size(), default_size),
+		"hitbox non restaurée après interruption HITSTUN")
+
+	# 5. reset_for_round() en cours d'attaque -> restauration immédiate.
+	await _frames(14)
+	ca.press_light()
+	await _frames(2)
+	a.reset_for_round()
+	_check(_same_v3(a.hitbox.get_hitbox_offset(), default_offset)
+		and _same_v3(a.hitbox.get_hitbox_size(), default_size),
+		"hitbox non restaurée après reset_for_round()")
+	await _close(m)
+	_end()
+
+
+func _test_hitbox_height_detection_hits_and_misses() -> void:
+	_begin("Mission 017 : détection physique HIGH (head), MID (torso), LOW (legs) et coup manqué hors volume")
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var b: Fighter = m.fighter_b
+	var ca = _ctrl(a)
+
+	var hits: Array[Dictionary] = []
+	a.hitbox.hit_detected.connect(func(hurtbox: Hurtbox, attack: AttackData, _attack_id: int) -> void:
+		hits.append({"zone": hurtbox.body_zone, "height": attack.height, "id": attack.id})
+	)
+
+	var cases := [
+		{
+			"atk": _make_test_attack(&"probe_high", AttackData.AttackType.BLUNT, AttackData.Height.HIGH,
+				Vector3(0.55, 1.62, 0.0), Vector3(0.50, 0.28, 0.30)),
+			"zone": &"head",
+			"should_hit": true,
+		},
+		{
+			"atk": _make_test_attack(&"probe_mid", AttackData.AttackType.BLUNT, AttackData.Height.MID,
+				Vector3(0.55, 1.18, 0.0), Vector3(0.50, 0.40, 0.30)),
+			"zone": &"torso",
+			"should_hit": true,
+		},
+		{
+			"atk": _make_test_attack(&"probe_low", AttackData.AttackType.BLUNT, AttackData.Height.LOW,
+				Vector3(0.55, 0.32, 0.0), Vector3(0.50, 0.32, 0.30)),
+			"zone": &"legs",
+			"should_hit": true,
+		},
+		{
+			"atk": _make_test_attack(&"probe_short_miss", AttackData.AttackType.BLUNT, AttackData.Height.MID,
+				Vector3(0.20, 1.18, 0.0), Vector3(0.20, 0.30, 0.30)),
+			"zone": &"",
+			"should_hit": false,
+		},
+	]
+
+	for c in cases:
+		a.reset_for_round()
+		b.reset_for_round()
+		_place(a, -0.45)
+		_place(b, 0.45)
+		await _frames(3)
+		hits.clear()
+		var atk: AttackData = c["atk"]
+		var hp_before := b.health
+		a.light_attack = atk
+		ca.press_light()
+		await _frames(atk.total_frames() + 4)
+		if c["should_hit"]:
+			_check(hits.size() == 1 and hits[0]["zone"] == c["zone"] and hits[0]["height"] == atk.height,
+				"%s : zone/hauteur attendue %s, observé %s" % [atk.id, c["zone"], hits])
+			_check(b.health < hp_before, "%s : aurait dû infliger des dégâts" % atk.id)
+		else:
+			_check(hits.is_empty() and is_equal_approx(b.health, hp_before),
+				"%s : aurait dû manquer la cible (hits=%s, hp=%.1f)" % [atk.id, hits, b.health])
+
+	await _close(m)
+	_end()
+
+
+func _test_hurtbox_posture_profiles_interruptions_and_reset() -> void:
+	_begin("Mission 017 : hurtboxes STANDING vs CROUCHING, indépendance par combattant, interruptions et reset")
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var b: Fighter = m.fighter_b
+	var ca = _ctrl(a)
+	await _frames(2)
+
+	# 1. Shapes Hurtbox strictement indépendantes entre FighterA et FighterB.
+	for zone: StringName in [&"head", &"torso", &"legs"]:
+		_check(a.get_hurtbox(zone).get_collision_shape() != b.get_hurtbox(zone).get_collision_shape(),
+			"FighterA et FighterB partagent la même Shape3D de hurtbox (%s)" % zone)
+
+	# 2. Valeurs de référence exactes STANDING (fighter.tscn).
+	var head_a := a.get_hurtbox(&"head")
+	var torso_a := a.get_hurtbox(&"torso")
+	var legs_a := a.get_hurtbox(&"legs")
+	var head_b := b.get_hurtbox(&"head")
+	var torso_b := b.get_hurtbox(&"torso")
+	var legs_b := b.get_hurtbox(&"legs")
+	var stand_head := head_a.get_shape_y_bounds()
+	var stand_torso := torso_a.get_shape_y_bounds()
+	var stand_legs := legs_a.get_shape_y_bounds()
+	_check(is_equal_approx(stand_head.x, 1.46) and is_equal_approx(stand_head.y, 1.78),
+		"bornes Head STANDING modifiées : %s" % stand_head)
+	_check(is_equal_approx(stand_torso.x, 0.855) and is_equal_approx(stand_torso.y, 1.505),
+		"bornes Torso STANDING modifiées : %s" % stand_torso)
+	_check(is_equal_approx(stand_legs.x, 0.0) and is_equal_approx(stand_legs.y, 0.90),
+		"bornes Legs STANDING modifiées : %s" % stand_legs)
+
+	# 3. Passage en CROUCHING : hurtboxes de FighterA abaissées, FighterB strictement inchangé.
+	ca.crouch = true
+	await _frames(3)
+	_check(a.get_posture() == FighterStateMachine.Posture.CROUCHING, "posture CROUCHING attendue")
+	var crouch_head := head_a.get_shape_y_bounds()
+	var crouch_torso := torso_a.get_shape_y_bounds()
+	var crouch_legs := legs_a.get_shape_y_bounds()
+	_check(is_equal_approx(crouch_head.x, 0.90) and is_equal_approx(crouch_head.y, 1.22),
+		"bornes Head CROUCHING incorrectes : %s" % crouch_head)
+	_check(is_equal_approx(crouch_torso.x, 0.49) and is_equal_approx(crouch_torso.y, 0.95),
+		"bornes Torso CROUCHING incorrectes : %s" % crouch_torso)
+	_check(is_equal_approx(crouch_legs.x, 0.0) and is_equal_approx(crouch_legs.y, 0.54),
+		"bornes Legs CROUCHING incorrectes : %s" % crouch_legs)
+	_check(head_b.get_shape_y_bounds().is_equal_approx(stand_head)
+		and torso_b.get_shape_y_bounds().is_equal_approx(stand_torso)
+		and legs_b.get_shape_y_bounds().is_equal_approx(stand_legs),
+		"accroupir FighterA a altéré les hurtboxes de FighterB")
+
+	# 4. Relâchement vers STANDING -> restauration exacte.
+	ca.crouch = false
+	await _frames(3)
+	_check(head_a.get_shape_y_bounds().is_equal_approx(stand_head)
+		and torso_a.get_shape_y_bounds().is_equal_approx(stand_torso)
+		and legs_a.get_shape_y_bounds().is_equal_approx(stand_legs),
+		"hurtboxes non restaurées après retour debout")
+
+	# 5. Interruption par HITSTUN pendant CROUCH -> restauration immédiate.
+	ca.crouch = true
+	await _frames(3)
+	a.apply_hit(5.0, 10, -1.0, false)
+	_check(a.state == Fighter.State.HITSTUN and head_a.get_shape_y_bounds().is_equal_approx(stand_head)
+		and torso_a.get_shape_y_bounds().is_equal_approx(stand_torso)
+		and legs_a.get_shape_y_bounds().is_equal_approx(stand_legs),
+		"hurtboxes non restaurées après interruption HITSTUN")
+	ca.crouch = false
+	await _frames(14)
+
+	# 6. Interruption par KO pendant CROUCH -> restauration immédiate.
+	ca.crouch = true
+	await _frames(3)
+	a.apply_hit(a.max_health + 10.0, 10, -1.5, false)
+	_check(a.state == Fighter.State.KO and head_a.get_shape_y_bounds().is_equal_approx(stand_head),
+		"hurtboxes non restaurées après KO")
+	ca.crouch = false
+
+	# 7. reset_for_round() pendant CROUCH -> restauration immédiate.
+	a.reset_for_round()
+	await _frames(2)
+	ca.crouch = true
+	await _frames(3)
+	_check(head_a.get_shape_y_bounds().is_equal_approx(crouch_head), "profil accroupi attendu avant reset")
+	a.reset_for_round()
+	_check(head_a.get_shape_y_bounds().is_equal_approx(stand_head)
+		and torso_a.get_shape_y_bounds().is_equal_approx(stand_torso)
+		and legs_a.get_shape_y_bounds().is_equal_approx(stand_legs),
+		"hurtboxes non restaurées après reset_for_round()")
+	ca.crouch = false
+	await _close(m)
+	_end()
+
+
+func _test_hitbox_height_vs_crouch_hurtbox_geometry() -> void:
+	_begin("Mission 017 : exploitabilité géométrique HIGH manque un volume accroupi, LOW touche debout et accroupi")
+	var m = await _new_match(true, true)
+	var a: Fighter = m.fighter_a
+	var b: Fighter = m.fighter_b
+	var ca = _ctrl(a)
+	var cb = _ctrl(b)
+
+	var hits: Array[StringName] = []
+	a.hitbox.hit_detected.connect(func(hurtbox: Hurtbox, _attack: AttackData, _attack_id: int) -> void:
+		hits.append(hurtbox.body_zone)
+	)
+
+	var high_atk := _make_test_attack(&"geo_high", AttackData.AttackType.BLUNT, AttackData.Height.HIGH,
+		Vector3(0.55, 1.62, 0.0), Vector3(0.50, 0.28, 0.30))  # Y ∈ [1.48, 1.76]
+	var low_atk := _make_test_attack(&"geo_low", AttackData.AttackType.BLUNT, AttackData.Height.LOW,
+		Vector3(0.55, 0.30, 0.0), Vector3(0.50, 0.34, 0.30))  # Y ∈ [0.13, 0.47]
+
+	# 1. HIGH sur FighterB accroupi (sommet hurtboxes = 1.22 m) -> manque géométriquement.
+	_place(a, -0.45)
+	_place(b, 0.45)
+	cb.crouch = true
+	await _frames(4)
+	_check(b.get_posture() == FighterStateMachine.Posture.CROUCHING, "FighterB doit être accroupi")
+	hits.clear()
+	var hp_crouch := b.health
+	a.light_attack = high_atk
+	ca.press_light()
+	await _frames(high_atk.total_frames() + 4)
+	_check(hits.is_empty() and is_equal_approx(b.health, hp_crouch),
+		"une hitbox HIGH [1.48..1.76] ne devrait pas toucher une cible accroupie [0.00..1.22] (hits=%s)" % [hits])
+
+	# 2. LOW sur FighterB accroupi (Legs ∈ [0.00, 0.54]) -> touche &'legs'.
+	hits.clear()
+	a.light_attack = low_atk
+	ca.press_light()
+	await _frames(low_atk.total_frames() + 4)
+	_check(hits.size() == 1 and hits[0] == &"legs" and b.health < hp_crouch,
+		"une hitbox LOW [0.13..0.47] doit toucher &'legs' sur cible accroupie (hits=%s)" % [hits])
+
+	cb.crouch = false
+	await _close(m)
+	_end()
+
 
 
 

@@ -16,3 +16,5 @@ blockstun_frames = 14
 hitstop_frames = 7
 knockback = 5.0
 arm_scale = 1.45
+hitbox_offset = Vector3(0.55, 1.25, 0)
+hitbox_size = Vector3(0.45, 0.6, 0.3)

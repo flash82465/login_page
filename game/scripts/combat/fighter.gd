@@ -33,6 +33,13 @@ const JUMP_VELOCITY := 7.8  ## m/s (impulsion verticale initiale)
 const JUMP_GRAVITY := 26.0  ## m/s² (gravité aérienne réactive, sans flottement)
 const JUMP_TAKEOFF_SPEED_FACTOR := 0.85  ## part de max_speed au décollage directionnel
 const GROUND_EPSILON := 0.02  ## tolérance verticale de détection du sol (m)
+## Profil Hurtboxes en posture CROUCHING (Mission 017) : cohérent avec les visuels capsule/silhouette.
+## En STANDING, chaque Hurtbox conserve strictement sa géométrie de référence (fighter.tscn).
+const CROUCH_HURTBOX_PROFILES := {
+	&"head": {"offset": Vector3(0.0, 1.06, 0.0), "radius": 0.16},
+	&"torso": {"offset": Vector3(0.0, 0.72, 0.0), "size": Vector3(0.5, 0.46, 0.35)},
+	&"legs": {"offset": Vector3(0.0, 0.27, 0.0), "size": Vector3(0.46, 0.54, 0.3)},
+}
 
 @export var display_name: String = "Combattant"
 @export var max_health: float = 100.0
@@ -76,6 +83,7 @@ var _buffer_frames: int = 0
 var _was_airborne: bool = false
 var _spawn_position: Vector3
 var _visual: FighterVisual
+var _hurtboxes: Dictionary = {}
 
 @onready var motor: FighterMotor = $Motor
 @onready var hitbox: Hitbox = $Hitbox
@@ -90,7 +98,9 @@ func _ready() -> void:
 	hitbox.owner_fighter = self
 	for child in $Hurtboxes.get_children():
 		if child is Hurtbox:
-			(child as Hurtbox).owner_fighter = self
+			var h := child as Hurtbox
+			h.owner_fighter = self
+			_hurtboxes[h.body_zone] = h
 	_setup_visual()
 	_update_visuals()
 
@@ -114,7 +124,9 @@ func reset_for_round() -> void:
 	_parry_armed = false
 	_next_parry_frame = 0
 	hitbox.deactivate()
+	hitbox.reset_shape()
 	state_machine.reset()
+	_apply_hurtbox_posture(state_machine.posture)
 	health_changed.emit(health, max_health)
 	_update_visuals()
 
@@ -225,6 +237,10 @@ func get_posture() -> FighterStateMachine.Posture:
 	return state_machine.posture
 
 
+func get_hurtbox(zone: StringName) -> Hurtbox:
+	return _hurtboxes.get(zone) as Hurtbox
+
+
 # --- Conséquences appliquées par le système de dégâts ------------------------------------
 
 func apply_hit(damage: float, stun_frames: int, knockback_velocity: float, blocked: bool) -> void:
@@ -309,6 +325,7 @@ func _start_attack(attack: AttackData) -> void:
 	current_attack_id += 1
 	_buffered_attack = null
 	_buffer_frames = 0
+	hitbox.configure_for_attack(attack)
 	_transition_to(State.ATTACK)
 	attack_started.emit(self, attack)
 
@@ -319,8 +336,8 @@ func _process_attack(delta: float) -> void:
 	if attack == null:
 		_transition_to(State.IDLE)
 		return
-	var first_active := attack.startup_frames + 1
-	var last_active := attack.startup_frames + attack.active_frames
+	var first_active := attack.first_active_frame()
+	var last_active := attack.last_active_frame()
 	if _state_frame == first_active:
 		hitbox.activate(attack, current_attack_id)
 	if _state_frame >= first_active and _state_frame <= last_active:
@@ -442,6 +459,7 @@ func _on_exit_state(previous: State) -> void:
 	match previous:
 		State.ATTACK:
 			hitbox.deactivate()
+			hitbox.reset_shape()
 			current_attack = null
 		State.BLOCK:
 			_parry_armed = false
@@ -450,7 +468,22 @@ func _on_exit_state(previous: State) -> void:
 
 
 func _on_posture_changed(previous: FighterStateMachine.Posture, current: FighterStateMachine.Posture) -> void:
+	_apply_hurtbox_posture(current)
 	posture_changed.emit(previous, current)
+
+
+func _apply_hurtbox_posture(target_posture: FighterStateMachine.Posture) -> void:
+	if target_posture == FighterStateMachine.Posture.CROUCHING:
+		for zone: StringName in _hurtboxes:
+			var h: Hurtbox = _hurtboxes[zone]
+			var profile: Dictionary = CROUCH_HURTBOX_PROFILES.get(zone, {})
+			if profile.has("radius"):
+				h.apply_sphere_profile(profile["offset"], float(profile["radius"]))
+			elif profile.has("size"):
+				h.apply_box_profile(profile["offset"], profile["size"])
+	else:
+		for h: Hurtbox in _hurtboxes.values():
+			h.reset_to_standing()
 
 
 func _flash(color: Color) -> void:
