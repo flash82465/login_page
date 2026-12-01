@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "status": "pending_validation",
+  "mission": "M016",
+  "godot_version": "4.4.1-stable",
+  "reference_commit": "",
+  "validated_on_android": false,
+  "reason": "Correction defensive BLOCKSTUN -> BLOCK sans frame IDLE intermediaire (M016) : en attente de validation physique sur Android avant verrouillage des SHA-256.",
+  "scenarios": {
+    "jeu": {
+      "frames": 3600,
+      "sha256": ""
+    },
+    "ia-capsules": {
+      "frames": 2400,
+      "sha256": ""
+    },
+    "ia-pantins": {
+      "frames": 2400,
+      "sha256": ""
+    }
+  }
+}
